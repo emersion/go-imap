@@ -2,6 +2,19 @@ image: alpine/latest
 packages:
   - dovecot
   - go
+  # for imaptest
+  - autoconf
+  - automake
+  - gettext-dev
+  - libtool
+  - bison
+  - openssl-dev
+  - zlib-dev
+  - wget
+  - flex
+  - curl
+  - gcc
+  - netcat-openbsd
 sources:
   - https://github.com/emersion/go-imap#v2
 tasks:
@@ -17,3 +30,25 @@ tasks:
   - gofmt: |
       cd go-imap
       test -z $(gofmt -l .)
+  - imaptest: |
+      git clone https://github.com/dovecot/core.git dovecot
+      cd dovecot
+      ./autogen.sh
+      ./configure --enable-maintainer-mode
+      make -j$(nproc)
+      cd -
+      git clone https://github.com/dovecot/imaptest.git
+      cd imaptest
+      ./autogen.sh
+      ./configure --with-dovecot=../dovecot
+      make -j$(nproc)
+      curl -fO https://dovecot.org/tmp/dovecot-crlf
+      (cd ../go-imap && go run -race ./cmd/imapmemserver -listen localhost:1143 -insecure-auth) &
+      for _ in $(seq 1 20); do
+        if nc -z localhost 1143; then
+          break
+        fi
+        sleep 1
+      done
+      src/imaptest user=user pass=user port=1143 mbox=dovecot-crlf test=src/tests || true
+      pkill imapmemserver
