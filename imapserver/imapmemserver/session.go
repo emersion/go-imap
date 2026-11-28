@@ -21,7 +21,7 @@ type UserSession struct {
 
 var (
 	_ imapserver.SessionIMAP4rev2 = (*UserSession)(nil)
-	_ imapserver.SessionQuota     = (*UserSession)(nil)
+	_ imapserver.SessionQuotaSet  = (*UserSession)(nil)
 )
 
 // NewUserSession creates a new user session.
@@ -164,6 +164,24 @@ func (sess *UserSession) GetQuota(root string) (*imap.QuotaData, error) {
 		}
 	}
 	return data, nil
+}
+
+// SetQuota replaces the user's quota limits, like User.SetQuota. The only
+// quota root is "". Removing every limit removes the quota root.
+func (sess *UserSession) SetQuota(root string, limits map[imap.QuotaResourceType]int64) (*imap.QuotaData, error) {
+	if root != quotaRoot {
+		return nil, &imap.Error{
+			Type: imap.StatusResponseTypeNo,
+			Code: imap.ResponseCodeNonExistent,
+			Text: "No such quota root",
+		}
+	}
+
+	sess.user.SetQuota(limits)
+
+	sess.user.mutex.Lock()
+	defer sess.user.mutex.Unlock()
+	return sess.user.quotaLocked(), nil
 }
 
 // GetQuotaRoot returns the quota roots for a mailbox.

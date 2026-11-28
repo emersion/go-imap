@@ -100,6 +100,9 @@ func (c *Conn) availableCaps() []imap.Cap {
 			for _, typ := range quotaSession.QuotaResourceTypes() {
 				caps = append(caps, imap.Cap("QUOTA=RES-"+string(typ)))
 			}
+			if _, ok := quotaSession.(SessionQuotaSet); ok {
+				caps = append(caps, imap.CapQuotaSet)
+			}
 		}
 
 		if appendLimitSession, ok := c.session.(SessionAppendLimit); ok {

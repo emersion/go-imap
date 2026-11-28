@@ -2,6 +2,7 @@ package imapserver
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/emersion/go-imap/v2"
 	"github.com/emersion/go-imap/v2/internal/imapwire"
@@ -10,8 +11,8 @@ import (
 // SessionQuota is an IMAP session which supports the QUOTA extension
 // (RFC 9208).
 //
-// SETQUOTA is not supported: it is always rejected with NOPERM and QUOTASET
-// is not advertised.
+// Unless the session also implements SessionQuotaSet, SETQUOTA is rejected
+// with NOPERM and QUOTASET is not advertised.
 type SessionQuota interface {
 	Session
 
@@ -30,6 +31,25 @@ type SessionQuota interface {
 	// GetQuotaRoot returns the quota roots for a mailbox, along with their
 	// usage and limits. The list may be empty if no quota root applies.
 	GetQuotaRoot(mailbox string) ([]imap.QuotaData, error)
+}
+
+// SessionQuotaSet is an IMAP session which supports the SETQUOTA command
+// of the QUOTA extension (RFC 9208). QUOTASET is advertised.
+type SessionQuotaSet interface {
+	SessionQuota
+
+	// SetQuota replaces the resource limits of a quota root. Any resource not
+	// in limits has no limit afterwards. limits is empty when the client
+	// removes every limit. Only resource types returned by
+	// QuotaResourceTypes are passed, at most once each.
+	//
+	// Whether the user may change the limits of root, and whether an unknown
+	// root is created, is up to the session. A refusal should be reported
+	// with an error, NOPERM for a permission problem.
+	//
+	// The returned quota root, when not nil and with at least one limited
+	// resource, is sent as an untagged QUOTA response.
+	SetQuota(root string, limits map[imap.QuotaResourceType]int64) (*imap.QuotaData, error)
 }
 
 func (c *Conn) handleGetQuota(dec *imapwire.Decoder) error {
@@ -105,6 +125,10 @@ func (c *Conn) handleSetQuota(dec *imapwire.Decoder) error {
 	if !dec.ExpectSP() || !dec.ExpectAString(&root) || !dec.ExpectSP() {
 		return dec.Err()
 	}
+	// The whole command is parsed before it is checked, so that the
+	// connection stays in sync after a refusal
+	limits := make(map[imap.QuotaResourceType]int64)
+	var duplicate imap.QuotaResourceType
 	err := dec.ExpectList(func() error {
 		var (
 			name  string
@@ -113,6 +137,11 @@ func (c *Conn) handleSetQuota(dec *imapwire.Decoder) error {
 		if !dec.ExpectAtom(&name) || !dec.ExpectSP() || !dec.ExpectNumber64(&limit) {
 			return dec.Err()
 		}
+		typ := imap.QuotaResourceType(strings.ToUpper(name))
+		if _, ok := limits[typ]; ok && duplicate == "" {
+			duplicate = typ
+		}
+		limits[typ] = limit
 		return nil
 	})
 	if err != nil {
@@ -126,15 +155,51 @@ func (c *Conn) handleSetQuota(dec *imapwire.Decoder) error {
 		return err
 	}
 
-	if _, ok := c.session.(SessionQuota); !ok {
+	quotaSession, ok := c.session.(SessionQuota)
+	if !ok {
 		return newClientBugError("QUOTA is not supported")
 	}
-
-	return &imap.Error{
-		Type: imap.StatusResponseTypeNo,
-		Code: imap.ResponseCodeNoPerm,
-		Text: "Quota limits cannot be changed",
+	session, ok := quotaSession.(SessionQuotaSet)
+	if !ok {
+		return &imap.Error{
+			Type: imap.StatusResponseTypeNo,
+			Code: imap.ResponseCodeNoPerm,
+			Text: "Quota limits cannot be changed",
+		}
 	}
+
+	if duplicate != "" {
+		return &imap.Error{
+			Type: imap.StatusResponseTypeBad,
+			Text: fmt.Sprintf("Quota resource %v listed more than once", duplicate),
+		}
+	}
+	supported := make(map[imap.QuotaResourceType]bool)
+	for _, typ := range session.QuotaResourceTypes() {
+		supported[typ] = true
+	}
+	for typ := range limits {
+		if !supported[typ] {
+			return &imap.Error{
+				Type: imap.StatusResponseTypeNo,
+				Text: fmt.Sprintf("Quota resource %v is not supported", typ),
+			}
+		}
+	}
+
+	data, err := session.SetQuota(root, limits)
+	if err != nil {
+		return err
+	}
+	if data == nil || len(data.Resources) == 0 {
+		// quota-list needs at least one resource
+		return nil
+	}
+	resources, err := quotaResources(session.QuotaResourceTypes(), data)
+	if err != nil {
+		return err
+	}
+	return c.writeQuota(data, resources)
 }
 
 func (c *Conn) writeQuotaRoot(mailbox string, l []imap.QuotaData) error {

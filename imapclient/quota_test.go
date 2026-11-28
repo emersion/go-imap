@@ -21,10 +21,29 @@ type noQuotaSession struct {
 	imapserver.SessionIMAP4rev2
 }
 
+// quotaSession is a session with QUOTA support but without SETQUOTA.
+type quotaSession interface {
+	imapserver.SessionIMAP4rev2
+	imapserver.SessionQuota
+}
+
+// readOnlyQuotaSession hides the SETQUOTA support of the wrapped session.
+type readOnlyQuotaSession struct {
+	quotaSession
+}
+
+// quotaMode is the QUOTA support of the session of newQuotaClientServerPair.
+type quotaMode int
+
+const (
+	quotaNone     quotaMode = iota // no imapserver.SessionQuota
+	quotaReadOnly                  // imapserver.SessionQuota only
+	quotaSettable                  // imapserver.SessionQuotaSet
+)
+
 // newQuotaClientServerPair returns a logged in client for a user with the
-// given quota limits and one message in INBOX. If quota is false, the session
-// doesn't implement imapserver.SessionQuota.
-func newQuotaClientServerPair(t *testing.T, limits map[imap.QuotaResourceType]int64, quota bool) *imapclient.Client {
+// given quota limits and one message in INBOX.
+func newQuotaClientServerPair(t *testing.T, limits map[imap.QuotaResourceType]int64, mode quotaMode) *imapclient.Client {
 	memServer := imapmemserver.New()
 	user := imapmemserver.NewUser(testUsername, testPassword)
 	user.Create("INBOX", nil)
@@ -33,8 +52,11 @@ func newQuotaClientServerPair(t *testing.T, limits map[imap.QuotaResourceType]in
 
 	conn, server := newMemServerConn(t, func() imapserver.Session {
 		sess := memServer.NewSession()
-		if !quota {
+		switch mode {
+		case quotaNone:
 			return noQuotaSession{sess.(imapserver.SessionIMAP4rev2)}
+		case quotaReadOnly:
+			return readOnlyQuotaSession{sess.(quotaSession)}
 		}
 		return sess
 	})
@@ -83,32 +105,40 @@ func wantIMAPError(t *testing.T, err error, typ imap.StatusResponseType, code im
 
 func TestQuota_capability(t *testing.T) {
 	tests := []struct {
-		name      string
-		quota     bool
-		wantQuota bool
-		wantTypes []imap.QuotaResourceType
+		name         string
+		mode         quotaMode
+		wantQuota    bool
+		wantQuotaSet bool
+		wantTypes    []imap.QuotaResourceType
 	}{
 		{
+			name:         "SessionQuotaSet",
+			mode:         quotaSettable,
+			wantQuota:    true,
+			wantQuotaSet: true,
+			wantTypes:    []imap.QuotaResourceType{imap.QuotaResourceMessage, imap.QuotaResourceStorage}, // sorted
+		},
+		{
 			name:      "SessionQuota",
-			quota:     true,
+			mode:      quotaReadOnly,
 			wantQuota: true,
 			wantTypes: []imap.QuotaResourceType{imap.QuotaResourceMessage, imap.QuotaResourceStorage}, // sorted
 		},
 		{
-			name:  "no SessionQuota",
-			quota: false,
+			name: "no SessionQuota",
+			mode: quotaNone,
 		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			client := newQuotaClientServerPair(t, testQuotaLimits, tc.quota)
+			client := newQuotaClientServerPair(t, testQuotaLimits, tc.mode)
 
 			caps := client.Caps()
 			if got := caps.Has(imap.CapQuota); got != tc.wantQuota {
 				t.Errorf("Caps().Has(QUOTA) = %v, want %v", got, tc.wantQuota)
 			}
-			if caps.Has(imap.CapQuotaSet) {
-				t.Errorf("Caps().Has(QUOTASET) = true, want false")
+			if got := caps.Has(imap.CapQuotaSet); got != tc.wantQuotaSet {
+				t.Errorf("Caps().Has(QUOTASET) = %v, want %v", got, tc.wantQuotaSet)
 			}
 			got := caps.QuotaResourceTypes()
 			sort.Slice(got, func(i, j int) bool { return got[i] < got[j] })
@@ -125,7 +155,7 @@ func TestQuota_capability(t *testing.T) {
 }
 
 func TestGetQuotaRoot(t *testing.T) {
-	client := newQuotaClientServerPair(t, testQuotaLimits, true)
+	client := newQuotaClientServerPair(t, testQuotaLimits, quotaSettable)
 
 	if err := client.Create("Quota Folder", nil).Wait(); err != nil {
 		t.Fatalf("Create() = %v", err)
@@ -151,7 +181,7 @@ func TestGetQuotaRoot(t *testing.T) {
 }
 
 func TestGetQuota(t *testing.T) {
-	client := newQuotaClientServerPair(t, testQuotaLimits, true)
+	client := newQuotaClientServerPair(t, testQuotaLimits, quotaSettable)
 
 	data, err := client.GetQuota("").Wait()
 	if err != nil {
@@ -169,7 +199,7 @@ func TestQuota_unlimited(t *testing.T) {
 	t.Run("one resource limited", func(t *testing.T) {
 		client := newQuotaClientServerPair(t, map[imap.QuotaResourceType]int64{
 			imap.QuotaResourceStorage: 1024,
-		}, true)
+		}, quotaSettable)
 
 		want := &imap.QuotaData{
 			Root: "",
@@ -196,7 +226,7 @@ func TestQuota_unlimited(t *testing.T) {
 	})
 
 	t.Run("no resource limited", func(t *testing.T) {
-		client := newQuotaClientServerPair(t, nil, true)
+		client := newQuotaClientServerPair(t, nil, quotaSettable)
 
 		l, err := client.GetQuotaRoot("INBOX").Wait()
 		if err != nil {
@@ -212,22 +242,117 @@ func TestQuota_unlimited(t *testing.T) {
 }
 
 func TestSetQuota(t *testing.T) {
-	client := newQuotaClientServerPair(t, testQuotaLimits, true)
+	client := newQuotaClientServerPair(t, testQuotaLimits, quotaSettable)
 
+	// Limits not listed are removed
 	limits := map[imap.QuotaResourceType]int64{imap.QuotaResourceStorage: 2048}
-	// A non-ASCII root is sent as a literal
-	for _, root := range []string{"", "Kvóta"} {
-		err := client.SetQuota(root, limits).Wait()
-		wantIMAPError(t, err, imap.StatusResponseTypeNo, imap.ResponseCodeNoPerm)
+	if err := client.SetQuota("", limits).Wait(); err != nil {
+		t.Fatalf("SetQuota() = %v", err)
+	}
+	want := &imap.QuotaData{
+		Root: "",
+		Resources: map[imap.QuotaResourceType]imap.QuotaResourceData{
+			imap.QuotaResourceStorage: {Usage: 1, Limit: 2048},
+		},
+	}
+	data, err := client.GetQuota("").Wait()
+	if err != nil {
+		t.Fatalf("GetQuota() = %v", err)
+	}
+	if !reflect.DeepEqual(data, want) {
+		t.Errorf("GetQuota() = %v, want %v", data, want)
 	}
 
-	// The connection is still usable and the quota is unchanged
-	data, err := client.GetQuota("").Wait()
+	// Removing every limit removes the quota root
+	if err := client.SetQuota("", nil).Wait(); err != nil {
+		t.Fatalf("SetQuota() with no limit = %v", err)
+	}
+	_, err = client.GetQuota("").Wait()
+	wantIMAPError(t, err, imap.StatusResponseTypeNo, imap.ResponseCodeNonExistent)
+	l, err := client.GetQuotaRoot("INBOX").Wait()
+	if err != nil || len(l) != 0 {
+		t.Errorf("GetQuotaRoot() = %v, %v, want no quota root", l, err)
+	}
+
+	// Setting a limit again creates it
+	if err := client.SetQuota("", testQuotaLimits).Wait(); err != nil {
+		t.Fatalf("SetQuota() = %v", err)
+	}
+	data, err = client.GetQuota("").Wait()
 	if err != nil {
 		t.Fatalf("GetQuota() = %v", err)
 	}
 	if !reflect.DeepEqual(data, &testQuotaData) {
 		t.Errorf("GetQuota() = %v, want %v", data, &testQuotaData)
+	}
+}
+
+func TestSetQuota_refused(t *testing.T) {
+	tests := []struct {
+		name     string
+		mode     quotaMode
+		root     string
+		limits   map[imap.QuotaResourceType]int64
+		wantType imap.StatusResponseType
+		wantCode imap.ResponseCode
+	}{
+		{
+			name:     "no SessionQuotaSet",
+			mode:     quotaReadOnly,
+			limits:   map[imap.QuotaResourceType]int64{imap.QuotaResourceStorage: 2048},
+			wantType: imap.StatusResponseTypeNo,
+			wantCode: imap.ResponseCodeNoPerm,
+		},
+		{
+			// A non-ASCII root is sent as a literal
+			name:     "no SessionQuotaSet, literal root",
+			mode:     quotaReadOnly,
+			root:     "Kvóta",
+			limits:   map[imap.QuotaResourceType]int64{imap.QuotaResourceStorage: 2048},
+			wantType: imap.StatusResponseTypeNo,
+			wantCode: imap.ResponseCodeNoPerm,
+		},
+		{
+			name:     "unknown root",
+			mode:     quotaSettable,
+			root:     "Kvóta",
+			limits:   map[imap.QuotaResourceType]int64{imap.QuotaResourceStorage: 2048},
+			wantType: imap.StatusResponseTypeNo,
+			wantCode: imap.ResponseCodeNonExistent,
+		},
+		{
+			name:     "unsupported resource",
+			mode:     quotaSettable,
+			limits:   map[imap.QuotaResourceType]int64{imap.QuotaResourceStorage: 2048, imap.QuotaResourceMailbox: 10},
+			wantType: imap.StatusResponseTypeNo,
+		},
+		{
+			name:     "no SessionQuota",
+			mode:     quotaNone,
+			limits:   map[imap.QuotaResourceType]int64{imap.QuotaResourceStorage: 2048},
+			wantType: imap.StatusResponseTypeBad,
+			wantCode: imap.ResponseCodeClientBug,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			client := newQuotaClientServerPair(t, testQuotaLimits, tc.mode)
+
+			err := client.SetQuota(tc.root, tc.limits).Wait()
+			wantIMAPError(t, err, tc.wantType, tc.wantCode)
+
+			if tc.mode == quotaNone {
+				return
+			}
+			// The connection is still usable and the quota is unchanged
+			data, err := client.GetQuota("").Wait()
+			if err != nil {
+				t.Fatalf("GetQuota() = %v", err)
+			}
+			if !reflect.DeepEqual(data, &testQuotaData) {
+				t.Errorf("GetQuota() = %v, want %v", data, &testQuotaData)
+			}
+		})
 	}
 }
 
@@ -246,7 +371,8 @@ func TestSetQuota_notAuthenticated(t *testing.T) {
 }
 
 // TestQuota_literal sends GETQUOTAROOT and SETQUOTA with synchronizing
-// literals, which imapclient doesn't use for these commands.
+// literals, which imapclient doesn't use for these commands, and checks the
+// raw SETQUOTA responses.
 func TestQuota_literal(t *testing.T) {
 	memServer := imapmemserver.New()
 	user := imapmemserver.NewUser(testUsername, testPassword)
@@ -312,13 +438,37 @@ func TestQuota_literal(t *testing.T) {
 	}
 
 	sendLiteral("A3 SETQUOTA ", "root", " (STORAGE 1)")
-	if got := readResponse("A3"); !strings.HasPrefix(got[len(got)-1], "A3 NO [NOPERM]") {
-		t.Errorf("SETQUOTA response = %q, want NO [NOPERM]", got)
+	if got := readResponse("A3"); !strings.HasPrefix(got[len(got)-1], "A3 NO [NONEXISTENT]") {
+		t.Errorf("SETQUOTA response = %q, want NO [NONEXISTENT]", got)
+	}
+
+	// Resource names are case-insensitive, and the new limits are sent in an
+	// untagged QUOTA response
+	write("A4 SETQUOTA \"\" (storage 2048)\r\n")
+	want = []string{
+		`* QUOTA "" (STORAGE 0 2048)`,
+		"A4 OK SETQUOTA completed",
+	}
+	if got := readResponse("A4"); !reflect.DeepEqual(got, want) {
+		t.Errorf("SETQUOTA response = %q, want %q", got, want)
+	}
+
+	write("A5 SETQUOTA \"\" (STORAGE 1 storage 2)\r\n")
+	if got := readResponse("A5"); len(got) != 1 || !strings.HasPrefix(got[0], "A5 BAD ") {
+		t.Errorf("SETQUOTA with a duplicate resource = %q, want BAD", got)
+	}
+
+	// Without any limit there is no QUOTA response, since quota-list needs a
+	// resource
+	write("A6 SETQUOTA \"\" ()\r\n")
+	want = []string{"A6 OK SETQUOTA completed"}
+	if got := readResponse("A6"); !reflect.DeepEqual(got, want) {
+		t.Errorf("SETQUOTA with no limit = %q, want %q", got, want)
 	}
 
 	// The connection is still in sync
-	write("A4 NOOP\r\n")
-	if got := readResponse("A4"); !strings.HasPrefix(got[len(got)-1], "A4 OK") {
+	write("A7 NOOP\r\n")
+	if got := readResponse("A7"); !strings.HasPrefix(got[len(got)-1], "A7 OK") {
 		t.Errorf("NOOP response = %q, want OK", got)
 	}
 }
