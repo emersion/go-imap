@@ -95,9 +95,9 @@ func (c *Conn) availableCaps() []imap.Cap {
 			imap.CapUnauthenticate,
 		})
 
-		if quotaSession, ok := c.session.(SessionQuota); ok {
+		if quotaSession, types, err := c.quotaSession(); err == nil {
 			caps = append(caps, imap.CapQuota)
-			for _, typ := range quotaSession.QuotaResourceTypes() {
+			for _, typ := range types {
 				caps = append(caps, imap.Cap("QUOTA=RES-"+string(typ)))
 			}
 			if _, ok := quotaSession.(SessionQuotaSet); ok {

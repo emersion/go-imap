@@ -19,6 +19,12 @@ type UserSession struct {
 	*mailbox // may be nil
 }
 
+var errNoSuchQuotaRoot = &imap.Error{
+	Type: imap.StatusResponseTypeNo,
+	Code: imap.ResponseCodeNonExistent,
+	Text: "No such quota root",
+}
+
 var (
 	_ imapserver.SessionIMAP4rev2 = (*UserSession)(nil)
 	_ imapserver.SessionQuotaSet  = (*UserSession)(nil)
@@ -53,28 +59,48 @@ func (sess *UserSession) Unselect() error {
 	return nil
 }
 
-func (sess *UserSession) Copy(numSet imap.NumSet, destName string) (*imap.CopyData, error) {
-	dest, err := sess.user.mailbox(destName)
-	if err != nil {
-		return nil, &imap.Error{
-			Type: imap.StatusResponseTypeNo,
-			Code: imap.ResponseCodeTryCreate,
-			Text: "No such mailbox",
-		}
-	} else if sess.mailbox != nil && dest == sess.mailbox.Mailbox {
+func (sess *UserSession) copyDestinationLocked(name string) (*Mailbox, error) {
+	dest := sess.user.mailboxes[name]
+	if dest == nil {
+		return nil, errTryCreateMailbox
+	}
+	if sess.mailbox != nil && dest == sess.mailbox.Mailbox {
 		return nil, &imap.Error{
 			Type: imap.StatusResponseTypeNo,
 			Text: "Source and destination mailboxes are identical",
 		}
 	}
+	return dest, nil
+}
+
+func (sess *UserSession) Copy(numSet imap.NumSet, destName string) (*imap.CopyData, error) {
+	sess.user.mutex.Lock()
+	defer sess.user.mutex.Unlock()
+
+	dest, err := sess.copyDestinationLocked(destName)
+	if err != nil {
+		return nil, err
+	}
+
+	sess.mailbox.mutex.Lock()
+	defer sess.mailbox.mutex.Unlock()
+
+	var messages []*message
+	var size int64
+	sess.mailbox.forEachLocked(numSet, func(seqNum uint32, msg *message) {
+		messages = append(messages, msg)
+		size += int64(len(msg.buf))
+	})
+	if err := sess.user.checkQuotaLocked(size, int64(len(messages)), sess.mailbox.Mailbox); err != nil {
+		return nil, err
+	}
 
 	var sourceUIDs, destUIDs imap.UIDSet
-	sess.mailbox.forEach(numSet, func(seqNum uint32, msg *message) {
+	for _, msg := range messages {
 		appendData := dest.copyMsg(msg)
 		sourceUIDs.AddNum(msg.uid)
 		destUIDs.AddNum(appendData.UID)
-	})
-
+	}
 	return &imap.CopyData{
 		UIDValidity: dest.uidValidity,
 		SourceUIDs:  sourceUIDs,
@@ -83,18 +109,30 @@ func (sess *UserSession) Copy(numSet imap.NumSet, destName string) (*imap.CopyDa
 }
 
 func (sess *UserSession) Move(w *imapserver.MoveWriter, numSet imap.NumSet, destName string) error {
-	dest, err := sess.user.mailbox(destName)
+	data, seqNums, err := sess.move(numSet, destName)
 	if err != nil {
-		return &imap.Error{
-			Type: imap.StatusResponseTypeNo,
-			Code: imap.ResponseCodeTryCreate,
-			Text: "No such mailbox",
+		return err
+	}
+	if err := w.WriteCopyData(data); err != nil {
+		return err
+	}
+	for _, seqNum := range seqNums {
+		if err := w.WriteExpunge(seqNum); err != nil {
+			return err
 		}
-	} else if sess.mailbox != nil && dest == sess.mailbox.Mailbox {
-		return &imap.Error{
-			Type: imap.StatusResponseTypeNo,
-			Text: "Source and destination mailboxes are identical",
-		}
+	}
+	return nil
+}
+
+func (sess *UserSession) move(numSet imap.NumSet, destName string) (*imap.CopyData, []uint32, error) {
+	// A move within the user's quota root doesn't increase usage. Serialize
+	// it with quota checks so they only see the final usage.
+	sess.user.mutex.Lock()
+	defer sess.user.mutex.Unlock()
+
+	dest, err := sess.copyDestinationLocked(destName)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	sess.mailbox.mutex.Lock()
@@ -109,23 +147,15 @@ func (sess *UserSession) Move(w *imapserver.MoveWriter, numSet imap.NumSet, dest
 		expunged[msg] = struct{}{}
 	})
 	seqNums := sess.mailbox.expungeLocked(expunged)
+	for i, seqNum := range seqNums {
+		seqNums[i] = sess.mailbox.tracker.EncodeSeqNum(seqNum)
+	}
 
-	err = w.WriteCopyData(&imap.CopyData{
+	return &imap.CopyData{
 		UIDValidity: dest.uidValidity,
 		SourceUIDs:  sourceUIDs,
 		DestUIDs:    destUIDs,
-	})
-	if err != nil {
-		return err
-	}
-
-	for _, seqNum := range seqNums {
-		if err := w.WriteExpunge(sess.mailbox.tracker.EncodeSeqNum(seqNum)); err != nil {
-			return err
-		}
-	}
-
-	return nil
+	}, seqNums, nil
 }
 
 func (sess *UserSession) Poll(w *imapserver.UpdateWriter, allowExpunge bool) error {
@@ -149,53 +179,30 @@ func (sess *UserSession) QuotaResourceTypes() []imap.QuotaResourceType {
 
 // GetQuota returns the usage and limits for a quota root.
 func (sess *UserSession) GetQuota(root string) (*imap.QuotaData, error) {
-	sess.user.mutex.Lock()
-	defer sess.user.mutex.Unlock()
-
-	var data *imap.QuotaData
-	if root == quotaRoot {
-		data = sess.user.quotaLocked()
-	}
-	if data == nil {
-		return nil, &imap.Error{
-			Type: imap.StatusResponseTypeNo,
-			Code: imap.ResponseCodeNonExistent,
-			Text: "No such quota root",
-		}
-	}
-	return data, nil
-}
-
-// SetQuota replaces the user's quota limits, like User.SetQuota. The only
-// quota root is "". Removing every limit removes the quota root.
-func (sess *UserSession) SetQuota(root string, limits map[imap.QuotaResourceType]int64) (*imap.QuotaData, error) {
 	if root != quotaRoot {
-		return nil, &imap.Error{
-			Type: imap.StatusResponseTypeNo,
-			Code: imap.ResponseCodeNonExistent,
-			Text: "No such quota root",
-		}
+		return nil, errNoSuchQuotaRoot
 	}
-
-	sess.user.SetQuota(limits)
 
 	sess.user.mutex.Lock()
 	defer sess.user.mutex.Unlock()
 	return sess.user.quotaLocked(), nil
 }
 
-// GetQuotaRoot returns the quota roots for a mailbox.
-func (sess *UserSession) GetQuotaRoot(mailbox string) ([]imap.QuotaData, error) {
+// SetQuota replaces the user's quota limits, like User.SetQuota.
+func (sess *UserSession) SetQuota(root string, limits map[imap.QuotaResourceType]int64) (*imap.QuotaData, error) {
+	if root != quotaRoot {
+		return nil, errNoSuchQuotaRoot
+	}
+
 	sess.user.mutex.Lock()
 	defer sess.user.mutex.Unlock()
+	sess.user.setQuotaLocked(limits)
+	return sess.user.quotaLocked(), nil
+}
 
-	if _, err := sess.user.mailboxLocked(mailbox); err != nil {
-		return nil, err
-	}
-
-	data := sess.user.quotaLocked()
-	if data == nil {
-		return nil, nil
-	}
-	return []imap.QuotaData{*data}, nil
+// GetQuotaRoot returns the user's quota root for any mailbox.
+func (sess *UserSession) GetQuotaRoot(_ string) ([]imap.QuotaData, error) {
+	sess.user.mutex.Lock()
+	defer sess.user.mutex.Unlock()
+	return []imap.QuotaData{*sess.user.quotaLocked()}, nil
 }

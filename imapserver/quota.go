@@ -18,18 +18,19 @@ type SessionQuota interface {
 
 	// QuotaResourceTypes returns the resource types supported by the server.
 	// Each is advertised as a QUOTA=RES-<type> capability. QUOTA responses
-	// only list these resource types, in this order.
+	// only list these resource types, in this order. An empty list disables
+	// the QUOTA extension for this session.
 	QuotaResourceTypes() []imap.QuotaResourceType
 
 	// GetQuota returns the usage and limits for a quota root. An unknown
 	// root should be reported with an error.
 	//
-	// A resource without a limit must be left out of QuotaData.Resources. A
-	// quota root must have at least one resource with a limit.
+	// A resource without a limit must be left out of QuotaData.Resources.
 	GetQuota(root string) (*imap.QuotaData, error)
 
 	// GetQuotaRoot returns the quota roots for a mailbox, along with their
-	// usage and limits. The list may be empty if no quota root applies.
+	// usage and limits. The mailbox need not exist. The list may be empty
+	// if no quota root applies.
 	GetQuotaRoot(mailbox string) ([]imap.QuotaData, error)
 }
 
@@ -47,9 +48,35 @@ type SessionQuotaSet interface {
 	// root is created, is up to the session. A refusal should be reported
 	// with an error, NOPERM for a permission problem.
 	//
-	// The returned quota root, when not nil and with at least one limited
-	// resource, is sent as an untagged QUOTA response.
+	// The returned quota root, when not nil, is sent as an untagged QUOTA
+	// response.
 	SetQuota(root string, limits map[imap.QuotaResourceType]int64) (*imap.QuotaData, error)
+}
+
+func (c *Conn) quotaSession() (SessionQuota, []imap.QuotaResourceType, error) {
+	if err := c.checkState(imap.ConnStateAuthenticated); err != nil {
+		return nil, nil, err
+	}
+	if session, ok := c.session.(SessionQuota); ok {
+		if types := session.QuotaResourceTypes(); len(types) != 0 {
+			return session, types, nil
+		}
+	}
+	return nil, nil, newClientBugError("QUOTA is not supported")
+}
+
+// hasQuotaType reports whether QUOTA=RES-<typ> is advertised.
+func (c *Conn) hasQuotaType(typ imap.QuotaResourceType) bool {
+	_, types, err := c.quotaSession()
+	if err != nil {
+		return false
+	}
+	for _, t := range types {
+		if t == typ {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *Conn) handleGetQuota(dec *imapwire.Decoder) error {
@@ -58,13 +85,9 @@ func (c *Conn) handleGetQuota(dec *imapwire.Decoder) error {
 		return dec.Err()
 	}
 
-	if err := c.checkState(imap.ConnStateAuthenticated); err != nil {
+	session, types, err := c.quotaSession()
+	if err != nil {
 		return err
-	}
-
-	session, ok := c.session.(SessionQuota)
-	if !ok {
-		return newClientBugError("QUOTA is not supported")
 	}
 
 	data, err := session.GetQuota(root)
@@ -72,7 +95,7 @@ func (c *Conn) handleGetQuota(dec *imapwire.Decoder) error {
 		return err
 	}
 
-	resources, err := quotaResources(session.QuotaResourceTypes(), data)
+	resources, err := quotaResources(types, data)
 	if err != nil {
 		return err
 	}
@@ -86,13 +109,9 @@ func (c *Conn) handleGetQuotaRoot(dec *imapwire.Decoder) error {
 		return dec.Err()
 	}
 
-	if err := c.checkState(imap.ConnStateAuthenticated); err != nil {
+	session, types, err := c.quotaSession()
+	if err != nil {
 		return err
-	}
-
-	session, ok := c.session.(SessionQuota)
-	if !ok {
-		return newClientBugError("QUOTA is not supported")
 	}
 
 	l, err := session.GetQuotaRoot(mailbox)
@@ -100,7 +119,6 @@ func (c *Conn) handleGetQuotaRoot(dec *imapwire.Decoder) error {
 		return err
 	}
 
-	types := session.QuotaResourceTypes()
 	resources := make([][]imap.QuotaResourceType, len(l))
 	for i := range l {
 		resources[i], err = quotaResources(types, &l[i])
@@ -151,13 +169,9 @@ func (c *Conn) handleSetQuota(dec *imapwire.Decoder) error {
 		return dec.Err()
 	}
 
-	if err := c.checkState(imap.ConnStateAuthenticated); err != nil {
+	quotaSession, types, err := c.quotaSession()
+	if err != nil {
 		return err
-	}
-
-	quotaSession, ok := c.session.(SessionQuota)
-	if !ok {
-		return newClientBugError("QUOTA is not supported")
 	}
 	session, ok := quotaSession.(SessionQuotaSet)
 	if !ok {
@@ -175,7 +189,7 @@ func (c *Conn) handleSetQuota(dec *imapwire.Decoder) error {
 		}
 	}
 	supported := make(map[imap.QuotaResourceType]bool)
-	for _, typ := range session.QuotaResourceTypes() {
+	for _, typ := range types {
 		supported[typ] = true
 	}
 	for typ := range limits {
@@ -191,11 +205,10 @@ func (c *Conn) handleSetQuota(dec *imapwire.Decoder) error {
 	if err != nil {
 		return err
 	}
-	if data == nil || len(data.Resources) == 0 {
-		// quota-list needs at least one resource
+	if data == nil {
 		return nil
 	}
-	resources, err := quotaResources(session.QuotaResourceTypes(), data)
+	resources, err := quotaResources(types, data)
 	if err != nil {
 		return err
 	}
@@ -225,10 +238,6 @@ func quotaResources(types []imap.QuotaResourceType, data *imap.QuotaData) ([]ima
 			return nil, fmt.Errorf("imapserver: negative usage or limit for quota resource %v in root %q", typ, data.Root)
 		}
 		l = append(l, typ)
-	}
-	if len(l) == 0 {
-		// RFC 9208 requires at least one resource in a QUOTA response
-		return nil, fmt.Errorf("imapserver: no resource with a limit in quota root %q", data.Root)
 	}
 	return l, nil
 }

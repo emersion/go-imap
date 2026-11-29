@@ -1,6 +1,7 @@
 package imapmemserver
 
 import (
+	"bytes"
 	"crypto/subtle"
 	"sort"
 	"strings"
@@ -14,6 +15,19 @@ const mailboxDelim rune = '/'
 
 // quotaRoot is the name of the quota root of a user.
 const quotaRoot = ""
+
+var (
+	errTryCreateMailbox = &imap.Error{
+		Type: imap.StatusResponseTypeNo,
+		Code: imap.ResponseCodeTryCreate,
+		Text: "No such mailbox",
+	}
+	errQuotaExceeded = &imap.Error{
+		Type: imap.StatusResponseTypeNo,
+		Code: imap.ResponseCodeOverQuota,
+		Text: "Quota limit exceeded",
+	}
+)
 
 type User struct {
 	username, password string
@@ -44,9 +58,14 @@ func (u *User) Login(username, password string) error {
 
 // SetQuota sets the quota limits for the user. Only the STORAGE (in units of
 // 1024 octets) and MESSAGE resources are supported, others are ignored.
-// Resources missing from limits have no limit. If no supported resource has
-// a limit, the user has no quota root.
+// Resources missing from limits have no limit.
 func (u *User) SetQuota(limits map[imap.QuotaResourceType]int64) {
+	u.mutex.Lock()
+	defer u.mutex.Unlock()
+	u.setQuotaLocked(limits)
+}
+
+func (u *User) setQuotaLocked(limits map[imap.QuotaResourceType]int64) {
 	l := make(map[imap.QuotaResourceType]int64)
 	for typ, limit := range limits {
 		switch typ {
@@ -55,37 +74,68 @@ func (u *User) SetQuota(limits map[imap.QuotaResourceType]int64) {
 		}
 	}
 
-	u.mutex.Lock()
 	u.quotaLimits = l
-	u.mutex.Unlock()
 }
 
-// quotaLocked returns the user's quota root, or nil if the user has none.
-func (u *User) quotaLocked() *imap.QuotaData {
-	if len(u.quotaLimits) == 0 {
-		return nil
-	}
-
-	var size, num int64
+// quotaUsageLocked counts usage across the user's mailboxes. If lockedMailbox
+// is non-nil, the caller already holds that mailbox's lock.
+func (u *User) quotaUsageLocked(lockedMailbox *Mailbox) (size, num int64) {
 	for _, mbox := range u.mailboxes {
-		mbox.mutex.Lock()
+		if mbox != lockedMailbox {
+			mbox.mutex.Lock()
+		}
 		size += mbox.sizeLocked()
 		num += int64(len(mbox.l))
-		mbox.mutex.Unlock()
+		if mbox != lockedMailbox {
+			mbox.mutex.Unlock()
+		}
 	}
+	return size, num
+}
 
-	usage := map[imap.QuotaResourceType]int64{
-		imap.QuotaResourceStorage: (size + 1023) / 1024,
-		imap.QuotaResourceMessage: num,
+func quotaStorageUnits(size int64) int64 {
+	units := size / 1024
+	if size%1024 != 0 {
+		units++
 	}
-	data := imap.QuotaData{
+	return units
+}
+
+func (u *User) quotaLocked() *imap.QuotaData {
+	data := &imap.QuotaData{
 		Root:      quotaRoot,
 		Resources: make(map[imap.QuotaResourceType]imap.QuotaResourceData),
+	}
+	if len(u.quotaLimits) == 0 {
+		return data
+	}
+
+	size, num := u.quotaUsageLocked(nil)
+	usage := map[imap.QuotaResourceType]int64{
+		imap.QuotaResourceStorage: quotaStorageUnits(size),
+		imap.QuotaResourceMessage: num,
 	}
 	for typ, limit := range u.quotaLimits {
 		data.Resources[typ] = imap.QuotaResourceData{Usage: usage[typ], Limit: limit}
 	}
-	return &data
+	return data
+}
+
+// checkQuotaLocked checks the projected usage before adding messages. The user
+// mutex serializes quota updates and all operations that can add messages.
+func (u *User) checkQuotaLocked(addedSize, addedMessages int64, lockedMailbox *Mailbox) error {
+	if len(u.quotaLimits) == 0 || addedMessages == 0 {
+		return nil
+	}
+
+	size, num := u.quotaUsageLocked(lockedMailbox)
+	storageLimit, storageLimited := u.quotaLimits[imap.QuotaResourceStorage]
+	messageLimit, messageLimited := u.quotaLimits[imap.QuotaResourceMessage]
+	if (storageLimited && quotaStorageUnits(size+addedSize) > storageLimit) ||
+		(messageLimited && num+addedMessages > messageLimit) {
+		return errQuotaExceeded
+	}
+	return nil
 }
 
 func (u *User) mailboxLocked(name string) (*Mailbox, error) {
@@ -162,13 +212,23 @@ func (u *User) List(w *imapserver.ListWriter, ref string, patterns []string, opt
 func (u *User) Append(mailbox string, r imap.LiteralReader, options *imap.AppendOptions) (*imap.AppendData, error) {
 	mbox, err := u.mailbox(mailbox)
 	if err != nil {
-		return nil, &imap.Error{
-			Type: imap.StatusResponseTypeNo,
-			Code: imap.ResponseCodeTryCreate,
-			Text: "No such mailbox",
-		}
+		return nil, errTryCreateMailbox
 	}
-	return mbox.appendLiteral(r, options)
+
+	var buf bytes.Buffer
+	if _, err := buf.ReadFrom(r); err != nil {
+		return nil, err
+	}
+
+	u.mutex.Lock()
+	defer u.mutex.Unlock()
+	if u.mailboxes[mailbox] != mbox {
+		return nil, errTryCreateMailbox
+	}
+	if err := u.checkQuotaLocked(int64(buf.Len()), 1, nil); err != nil {
+		return nil, err
+	}
+	return mbox.appendBytes(buf.Bytes(), options), nil
 }
 
 func (u *User) Create(name string, options *imap.CreateOptions) error {

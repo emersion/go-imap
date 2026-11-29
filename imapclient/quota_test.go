@@ -32,13 +32,42 @@ type readOnlyQuotaSession struct {
 	quotaSession
 }
 
+type quotaSetSession interface {
+	imapserver.SessionIMAP4rev2
+	imapserver.SessionQuotaSet
+}
+
+type noQuotaResourcesSession struct {
+	quotaSetSession
+}
+
+func (noQuotaResourcesSession) QuotaResourceTypes() []imap.QuotaResourceType {
+	return nil
+}
+
+// missingDeletedStorageSession advertises QUOTA=RES-STORAGE but leaves
+// DELETED-STORAGE out of its STATUS data.
+type missingDeletedStorageSession struct {
+	quotaSetSession
+}
+
+func (sess missingDeletedStorageSession) Status(mailbox string, options *imap.StatusOptions) (*imap.StatusData, error) {
+	data, err := sess.quotaSetSession.Status(mailbox, options)
+	if data != nil {
+		data.DeletedStorage = nil
+	}
+	return data, err
+}
+
 // quotaMode is the QUOTA support of the session of newQuotaClientServerPair.
 type quotaMode int
 
 const (
-	quotaNone     quotaMode = iota // no imapserver.SessionQuota
-	quotaReadOnly                  // imapserver.SessionQuota only
-	quotaSettable                  // imapserver.SessionQuotaSet
+	quotaNone quotaMode = iota // no imapserver.SessionQuota
+	quotaNoResources
+	quotaReadOnly // imapserver.SessionQuota only
+	quotaSettable // imapserver.SessionQuotaSet
+	quotaMissingDeletedStorage
 )
 
 // newQuotaClientServerPair returns a logged in client for a user with the
@@ -55,8 +84,12 @@ func newQuotaClientServerPair(t *testing.T, limits map[imap.QuotaResourceType]in
 		switch mode {
 		case quotaNone:
 			return noQuotaSession{sess.(imapserver.SessionIMAP4rev2)}
+		case quotaNoResources:
+			return noQuotaResourcesSession{sess.(quotaSetSession)}
 		case quotaReadOnly:
 			return readOnlyQuotaSession{sess.(quotaSession)}
+		case quotaMissingDeletedStorage:
+			return missingDeletedStorageSession{sess.(quotaSetSession)}
 		}
 		return sess
 	})
@@ -68,14 +101,24 @@ func newQuotaClientServerPair(t *testing.T, limits map[imap.QuotaResourceType]in
 	if err := client.Login(testUsername, testPassword).Wait(); err != nil {
 		t.Fatalf("Login().Wait() = %v", err)
 	}
-	appendCmd := client.Append("INBOX", int64(len(simpleRawMessage)), nil)
-	appendCmd.Write([]byte(simpleRawMessage))
-	appendCmd.Close()
-	if _, err := appendCmd.Wait(); err != nil {
+	if err := appendQuotaMessage(t, client, "INBOX", simpleRawMessage); err != nil {
 		t.Fatalf("AppendCommand.Wait() = %v", err)
 	}
 
 	return client
+}
+
+func appendQuotaMessage(t *testing.T, client *imapclient.Client, mailbox, message string) error {
+	t.Helper()
+	cmd := client.Append(mailbox, int64(len(message)), nil)
+	if _, err := io.WriteString(cmd, message); err != nil {
+		t.Fatalf("AppendCommand.Write() = %v", err)
+	}
+	if err := cmd.Close(); err != nil {
+		t.Fatalf("AppendCommand.Close() = %v", err)
+	}
+	_, err := cmd.Wait()
+	return err
 }
 
 var testQuotaLimits = map[imap.QuotaResourceType]int64{
@@ -128,6 +171,10 @@ func TestQuota_capability(t *testing.T) {
 			name: "no SessionQuota",
 			mode: quotaNone,
 		},
+		{
+			name: "SessionQuotaSet without resource types",
+			mode: quotaNoResources,
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -149,6 +196,10 @@ func TestQuota_capability(t *testing.T) {
 			if !tc.wantQuota {
 				_, err := client.GetQuota("").Wait()
 				wantIMAPError(t, err, imap.StatusResponseTypeBad, imap.ResponseCodeClientBug)
+				_, err = client.GetQuotaRoot("INBOX").Wait()
+				wantIMAPError(t, err, imap.StatusResponseTypeBad, imap.ResponseCodeClientBug)
+				err = client.SetQuota("", nil).Wait()
+				wantIMAPError(t, err, imap.StatusResponseTypeBad, imap.ResponseCodeClientBug)
 			}
 		})
 	}
@@ -161,7 +212,7 @@ func TestGetQuotaRoot(t *testing.T) {
 		t.Fatalf("Create() = %v", err)
 	}
 
-	for _, mailbox := range []string{"INBOX", "Quota Folder"} {
+	for _, mailbox := range []string{"INBOX", "Quota Folder", "Nonexistent"} {
 		t.Run(mailbox, func(t *testing.T) {
 			data, err := client.GetQuotaRoot(mailbox).Wait()
 			if err != nil {
@@ -173,11 +224,6 @@ func TestGetQuotaRoot(t *testing.T) {
 			}
 		})
 	}
-
-	t.Run("nonexistent mailbox", func(t *testing.T) {
-		_, err := client.GetQuotaRoot("Nonexistent").Wait()
-		wantIMAPError(t, err, imap.StatusResponseTypeNo, imap.ResponseCodeNonExistent)
-	})
 }
 
 func TestGetQuota(t *testing.T) {
@@ -232,12 +278,15 @@ func TestQuota_unlimited(t *testing.T) {
 		if err != nil {
 			t.Fatalf("GetQuotaRoot() = %v", err)
 		}
-		if len(l) != 0 {
-			t.Errorf("GetQuotaRoot() = %v, want no quota root", l)
+		want := imap.QuotaData{Root: "", Resources: map[imap.QuotaResourceType]imap.QuotaResourceData{}}
+		if !reflect.DeepEqual(l, []imap.QuotaData{want}) {
+			t.Errorf("GetQuotaRoot() = %v, want [%v]", l, want)
 		}
 
-		_, err = client.GetQuota("").Wait()
-		wantIMAPError(t, err, imap.StatusResponseTypeNo, imap.ResponseCodeNonExistent)
+		data, err := client.GetQuota("").Wait()
+		if err != nil || !reflect.DeepEqual(data, &want) {
+			t.Errorf("GetQuota() = %v, %v, want %v", data, err, &want)
+		}
 	})
 }
 
@@ -263,18 +312,16 @@ func TestSetQuota(t *testing.T) {
 		t.Errorf("GetQuota() = %v, want %v", data, want)
 	}
 
-	// Removing every limit removes the quota root
+	// Removing every limit leaves the existing root with no limits
 	if err := client.SetQuota("", nil).Wait(); err != nil {
 		t.Fatalf("SetQuota() with no limit = %v", err)
 	}
-	_, err = client.GetQuota("").Wait()
-	wantIMAPError(t, err, imap.StatusResponseTypeNo, imap.ResponseCodeNonExistent)
-	l, err := client.GetQuotaRoot("INBOX").Wait()
-	if err != nil || len(l) != 0 {
-		t.Errorf("GetQuotaRoot() = %v, %v, want no quota root", l, err)
+	data, err = client.GetQuota("").Wait()
+	if err != nil || data == nil || data.Root != "" || len(data.Resources) != 0 {
+		t.Errorf("GetQuota() = %v, %v, want quota root with no resources", data, err)
 	}
 
-	// Setting a limit again creates it
+	// Limits can be set again on the same root
 	if err := client.SetQuota("", testQuotaLimits).Wait(); err != nil {
 		t.Fatalf("SetQuota() = %v", err)
 	}
@@ -458,10 +505,9 @@ func TestQuota_literal(t *testing.T) {
 		t.Errorf("SETQUOTA with a duplicate resource = %q, want BAD", got)
 	}
 
-	// Without any limit there is no QUOTA response, since quota-list needs a
-	// resource
+	// An empty list reports a quota root with no resource limits.
 	write("A6 SETQUOTA \"\" ()\r\n")
-	want = []string{"A6 OK SETQUOTA completed"}
+	want = []string{`* QUOTA "" ()`, "A6 OK SETQUOTA completed"}
 	if got := readResponse("A6"); !reflect.DeepEqual(got, want) {
 		t.Errorf("SETQUOTA with no limit = %q, want %q", got, want)
 	}
@@ -470,5 +516,170 @@ func TestQuota_literal(t *testing.T) {
 	write("A7 NOOP\r\n")
 	if got := readResponse("A7"); !strings.HasPrefix(got[len(got)-1], "A7 OK") {
 		t.Errorf("NOOP response = %q, want OK", got)
+	}
+}
+
+func TestQuotaDeletedStorage(t *testing.T) {
+	client := newQuotaClientServerPair(t, testQuotaLimits, quotaSettable)
+	options := &imap.StatusOptions{NumDeleted: true, DeletedStorage: true}
+	checkStatus := func(wantNum uint32, wantSize int64) {
+		t.Helper()
+		data, err := client.Status("INBOX", options).Wait()
+		if err != nil {
+			t.Fatalf("STATUS (DELETED DELETED-STORAGE) failed: %v", err)
+		}
+		if data.NumDeleted == nil || *data.NumDeleted != wantNum {
+			t.Errorf("STATUS = %+v, want %d deleted messages", data, wantNum)
+		}
+		if data.DeletedStorage == nil || *data.DeletedStorage != wantSize {
+			t.Errorf("STATUS = %+v, want %d deleted storage units", data, wantSize)
+		}
+	}
+
+	checkStatus(0, 0)
+	if err := appendQuotaMessage(t, client, "INBOX", "keep this message"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.Select("INBOX", nil).Wait(); err != nil {
+		t.Fatalf("Select INBOX before marking a message deleted: %v", err)
+	}
+	if err := client.Store(imap.SeqSetNum(1), &imap.StoreFlags{
+		Op: imap.StoreFlagsAdd, Flags: []imap.Flag{imap.FlagDeleted}, Silent: true,
+	}, nil).Close(); err != nil {
+		t.Fatal(err)
+	}
+	// DELETED-STORAGE is in units of 1024 octets, rounded up, like STORAGE
+	checkStatus(1, 1)
+}
+
+func TestQuotaDeletedStorageNotAdvertised(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		mode quotaMode
+	}{
+		{"no SessionQuota", quotaNone},
+		{"no resource types", quotaNoResources},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := newQuotaClientServerPair(t, testQuotaLimits, tc.mode)
+			options := &imap.StatusOptions{DeletedStorage: true}
+
+			_, err := client.Status("INBOX", options).Wait()
+			wantIMAPError(t, err, imap.StatusResponseTypeBad, "")
+
+			_, err = client.List("", "INBOX", &imap.ListOptions{ReturnStatus: options}).Collect()
+			wantIMAPError(t, err, imap.StatusResponseTypeBad, "")
+
+			// The connection is still usable
+			if err := client.Noop().Wait(); err != nil {
+				t.Fatalf("NOOP after refused STATUS: %v", err)
+			}
+		})
+	}
+}
+
+func TestQuotaStatusMissingItem(t *testing.T) {
+	client := newQuotaClientServerPair(t, testQuotaLimits, quotaMissingDeletedStorage)
+
+	_, err := client.Status("INBOX", &imap.StatusOptions{NumMessages: true, DeletedStorage: true}).Wait()
+	wantIMAPError(t, err, imap.StatusResponseTypeNo, imap.ResponseCodeServerBug)
+
+	// The server did not panic and the connection is still usable
+	data, err := client.Status("INBOX", &imap.StatusOptions{NumMessages: true}).Wait()
+	if err != nil {
+		t.Fatalf("STATUS (MESSAGES) after the failed STATUS: %v", err)
+	}
+	if data.NumMessages == nil || *data.NumMessages != 1 {
+		t.Errorf("STATUS = %+v, want 1 message", data)
+	}
+}
+
+func TestQuotaEnforcement(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		resource imap.QuotaResourceType
+		limit    int64
+		second   string
+	}{
+		{"message limit", imap.QuotaResourceMessage, 3, simpleRawMessage},
+		{"storage limit", imap.QuotaResourceStorage, 1, strings.Repeat("x", 1024-len(simpleRawMessage))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := newQuotaClientServerPair(t, map[imap.QuotaResourceType]int64{tc.resource: tc.limit}, quotaSettable)
+			if err := client.Create("Archive", nil).Wait(); err != nil {
+				t.Fatal(err)
+			}
+			if err := appendQuotaMessage(t, client, "INBOX", tc.second); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := client.Select("INBOX", nil).Wait(); err != nil {
+				t.Fatal(err)
+			}
+
+			// A two-message copy would exceed the limit. Neither message is copied.
+			_, err := client.Copy(imap.SeqSetNum(1, 2), "Archive").Wait()
+			wantIMAPError(t, err, imap.StatusResponseTypeNo, imap.ResponseCodeOverQuota)
+			data, err := client.Status("Archive", &imap.StatusOptions{NumMessages: true, UIDNext: true}).Wait()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if data.NumMessages == nil || *data.NumMessages != 0 || data.UIDNext != 1 {
+				t.Errorf("STATUS Archive = %+v, want 0 messages and UIDNEXT 1", data)
+			}
+
+			if tc.resource == imap.QuotaResourceMessage {
+				if _, err := client.Copy(imap.SeqSetNum(1), "Archive").Wait(); err != nil {
+					t.Fatalf("Copy() within quota: %v", err)
+				}
+			}
+			err = appendQuotaMessage(t, client, "INBOX", "x")
+			wantIMAPError(t, err, imap.StatusResponseTypeNo, imap.ResponseCodeOverQuota)
+
+			// A move within the same quota root uses no additional quota.
+			if _, err := client.Move(imap.SeqSetNum(1), "Archive").Wait(); err != nil {
+				t.Fatalf("Move() at quota limit: %v", err)
+			}
+			quota, err := client.GetQuota("").Wait()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := quota.Resources[tc.resource].Usage; got != tc.limit {
+				t.Errorf("quota usage = %d, want %d", got, tc.limit)
+			}
+		})
+	}
+}
+
+func TestQuotaConcurrentAppend(t *testing.T) {
+	user := imapmemserver.NewUser(testUsername, testPassword)
+	mailboxes := []string{"INBOX", "Archive"}
+	for _, mailbox := range mailboxes {
+		if err := user.Create(mailbox, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	user.SetQuota(map[imap.QuotaResourceType]int64{imap.QuotaResourceMessage: 1})
+
+	start := make(chan struct{})
+	results := make(chan error, len(mailboxes))
+	for _, mailbox := range mailboxes {
+		go func(mailbox string) {
+			<-start
+			_, err := user.Append(mailbox, strings.NewReader(simpleRawMessage), &imap.AppendOptions{})
+			results <- err
+		}(mailbox)
+	}
+	close(start)
+
+	var succeeded int
+	for range mailboxes {
+		if err := <-results; err == nil {
+			succeeded++
+		} else {
+			wantIMAPError(t, err, imap.StatusResponseTypeNo, imap.ResponseCodeOverQuota)
+		}
+	}
+	if succeeded != 1 {
+		t.Errorf("%d concurrent APPENDs succeeded, want 1", succeeded)
 	}
 }
