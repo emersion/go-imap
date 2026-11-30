@@ -81,7 +81,11 @@ func (c *Conn) handleSearch(tag string, dec *imapwire.Decoder, numKind NumKind) 
 	}
 
 	if criteria.HasModSeq() {
-		c.enable(imap.CapCondStore)
+		if c.enable(imap.CapCondStore) {
+			if err := c.sendHighestModSeqIfSelected(); err != nil {
+				return err
+			}
+		}
 	}
 
 	data, err := c.session.Search(numKind, &criteria, &options)

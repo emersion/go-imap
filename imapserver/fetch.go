@@ -107,7 +107,11 @@ func (c *Conn) handleFetch(dec *imapwire.Decoder, numKind NumKind) error {
 	}
 
 	if options.ChangedSince != 0 || options.ModSeq {
-		c.enable(imap.CapCondStore)
+		if c.enable(imap.CapCondStore) {
+			if err := c.sendHighestModSeqIfSelected(); err != nil {
+				return err
+			}
+		}
 	}
 
 	w := &FetchWriter{conn: c, options: writerOptions}

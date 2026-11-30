@@ -23,15 +23,25 @@ func (c *Conn) handleEnable(dec *imapwire.Decoder) error {
 		return err
 	}
 
+	condStoreEnabling := false
 	var enabled []imap.Cap
 	for _, req := range requested {
 		switch req {
-		case imap.CapIMAP4rev2, imap.CapUTF8Accept, imap.CapCondStore:
+		case imap.CapCondStore:
+			condStoreEnabling = true
+			fallthrough
+		case imap.CapIMAP4rev2, imap.CapUTF8Accept:
 			enabled = append(enabled, req)
 		}
 	}
 
 	c.enable(enabled...)
+
+	if condStoreEnabling {
+		if err := c.sendHighestModSeqIfSelected(); err != nil {
+			return err
+		}
+	}
 
 	enc := newResponseEncoder(c)
 	defer enc.end()

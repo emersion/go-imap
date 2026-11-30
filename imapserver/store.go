@@ -85,7 +85,11 @@ func (c *Conn) handleStore(tag string, dec *imapwire.Decoder, numKind NumKind) e
 	}
 
 	if options.UnchangedSince != nil {
-		c.enable(imap.CapCondStore)
+		if c.enable(imap.CapCondStore) {
+			if err := c.sendHighestModSeqIfSelected(); err != nil {
+				return err
+			}
+		}
 	}
 
 	w := &FetchWriter{conn: c}
