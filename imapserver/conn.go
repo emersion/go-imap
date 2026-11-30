@@ -47,6 +47,7 @@ type Conn struct {
 	state    imap.ConnState
 	session  Session
 	readOnly bool
+	mailbox  string
 }
 
 func newConn(c net.Conn, server *Server) *Conn {
