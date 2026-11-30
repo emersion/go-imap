@@ -13,6 +13,9 @@ func (c *Conn) handleMove(dec *imapwire.Decoder, numKind NumKind) error {
 	if err := c.checkState(imap.ConnStateSelected); err != nil {
 		return err
 	}
+	if err := c.checkReadOnly(); err != nil {
+		return err
+	}
 	session, ok := c.session.(SessionMove)
 	if !ok {
 		return newClientBugError("MOVE is not supported")
