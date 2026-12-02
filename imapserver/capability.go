@@ -95,6 +95,16 @@ func (c *Conn) availableCaps() []imap.Cap {
 			imap.CapUnauthenticate,
 		})
 
+		if quotaSession, types, err := c.quotaSession(); err == nil {
+			caps = append(caps, imap.CapQuota)
+			for _, typ := range types {
+				caps = append(caps, imap.Cap("QUOTA=RES-"+string(typ)))
+			}
+			if _, ok := quotaSession.(SessionQuotaSet); ok {
+				caps = append(caps, imap.CapQuotaSet)
+			}
+		}
+
 		if appendLimitSession, ok := c.session.(SessionAppendLimit); ok {
 			limit := appendLimitSession.AppendLimit()
 			caps = append(caps, imap.Cap(fmt.Sprintf("APPENDLIMIT=%d", limit)))
