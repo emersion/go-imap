@@ -222,6 +222,30 @@ func (mbox *Mailbox) CopyMessages(uid bool, seqset *imap.SeqSet, destName string
 	return nil
 }
 
+func (mbox *Mailbox) MoveMessages(uid bool, seqset *imap.SeqSet, destName string) error {
+	if err := mbox.CopyMessages(uid, seqset, destName); err != nil {
+		return err
+	}
+
+	for i := len(mbox.Messages) - 1; i >= 0; i-- {
+		msg := mbox.Messages[i]
+
+		var id uint32
+		if uid {
+			id = msg.Uid
+		} else {
+			id = uint32(i + 1)
+		}
+		if !seqset.Contains(id) {
+			continue
+		}
+
+		mbox.Messages = append(mbox.Messages[:i], mbox.Messages[i+1:]...)
+	}
+
+	return nil
+}
+
 func (mbox *Mailbox) Expunge() error {
 	for i := len(mbox.Messages) - 1; i >= 0; i-- {
 		msg := mbox.Messages[i]
