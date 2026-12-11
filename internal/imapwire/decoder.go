@@ -582,7 +582,11 @@ func (dec *Decoder) Literal(ptr *string) bool {
 	}
 	if dec.CheckBufferedLiteralFunc != nil {
 		if err := dec.CheckBufferedLiteralFunc(lit.Size(), nonSync); err != nil {
-			lit.cancel()
+			// If literal is non-synchronizing, we can't cancel it: the client
+			// will send it unconditionally
+			if !nonSync {
+				lit.cancel()
+			}
 			return dec.returnErr(err)
 		}
 	}
