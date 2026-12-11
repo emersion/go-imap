@@ -259,12 +259,12 @@ func (dec *Decoder) ExpectText(ptr *string) bool {
 	return dec.Expect(dec.Text(ptr), "text")
 }
 
-func (dec *Decoder) DiscardUntilByte(untilCh byte) {
+func (dec *Decoder) DiscardUntilFunc(stop func(ch byte) bool) {
 	for {
 		ch, ok := dec.readByte()
 		if !ok {
 			return
-		} else if ch == untilCh {
+		} else if stop(ch) {
 			dec.mustUnreadByte()
 			return
 		}
