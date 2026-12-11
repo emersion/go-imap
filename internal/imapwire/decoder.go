@@ -263,12 +263,22 @@ func (dec *Decoder) DiscardUntilByte(untilCh byte) {
 	}
 }
 
+// DiscardLine discards any partially read command.
 func (dec *Decoder) DiscardLine() {
 	if dec.crlf {
 		return
 	}
-	var text string
-	dec.Text(&text)
+
+	for {
+		b, ok := dec.readByte()
+		if !ok {
+			break
+		} else if b == '\r' || b == '\n' {
+			dec.mustUnreadByte()
+			break
+		}
+	}
+
 	dec.CRLF()
 }
 
