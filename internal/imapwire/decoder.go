@@ -264,22 +264,30 @@ func (dec *Decoder) DiscardUntilByte(untilCh byte) {
 }
 
 // DiscardLine discards any partially read command.
-func (dec *Decoder) DiscardLine() {
+//
+// If the current command line can't be discarded (e.g. due to a line length
+// limit or a rejected literal), false is returned.
+func (dec *Decoder) DiscardLine() bool {
+	if dec.literal {
+		// In the middle of a literal, dec.crlf is true but we can't discard
+		// the literal
+		return false
+	}
 	if dec.crlf {
-		return
+		return true
 	}
 
 	for {
 		b, ok := dec.readByte()
 		if !ok {
-			break
+			return false
 		} else if b == '\r' || b == '\n' {
 			dec.mustUnreadByte()
 			break
 		}
 	}
 
-	dec.CRLF()
+	return dec.CRLF()
 }
 
 func (dec *Decoder) DiscardValue() bool {

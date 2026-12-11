@@ -295,7 +295,9 @@ func (c *Conn) readCommand(dec *imapwire.Decoder) error {
 		}
 	}
 
-	dec.DiscardLine()
+	// If we can't discard any potential partially consumed command line, the
+	// connection cannot be recovered and must be closed
+	fatal := !dec.DiscardLine()
 
 	var (
 		resp    *imap.StatusResponse
@@ -325,7 +327,16 @@ func (c *Conn) readCommand(dec *imapwire.Decoder) error {
 			Text: fmt.Sprintf("%v completed", name),
 		}
 	}
-	return c.writeStatusResp(tag, resp)
+	if err := c.writeStatusResp(tag, resp); err != nil {
+		return err
+	}
+	if fatal {
+		if err := c.Bye("Fatal error"); err != nil {
+			return err
+		}
+		return fmt.Errorf("imapserver: fatal error: %v", err)
+	}
+	return nil
 }
 
 func (c *Conn) handleNoop(dec *imapwire.Decoder) error {
