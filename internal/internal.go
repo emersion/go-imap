@@ -77,13 +77,45 @@ func ExpectCap(dec *imapwire.Decoder) (imap.Cap, error) {
 	return canonicalCap(name), nil
 }
 
+// flagKeyword reads a flag name. Some servers return keywords that contain
+// ']' - Cyrus IMAP 2.4 does this for "[label]" - and ']' is an atom-special, so
+// a plain atom stops inside the keyword and the whole response fails to parse.
+// Read the bracketed part as a whole so such a mailbox stays selectable.
+// See https://github.com/emersion/go-imap/issues/801
+func flagKeyword(dec *imapwire.Decoder, ptr *string) bool {
+	var name string
+	if !dec.Atom(&name) {
+		return false
+	}
+	if !strings.HasPrefix(name, "[") {
+		*ptr = name
+		return true
+	}
+	depth := strings.Count(name, "[") - strings.Count(name, "]")
+	for depth > 0 {
+		if dec.Special(']') {
+			depth--
+			name += "]"
+			continue
+		}
+		var part string
+		if !dec.Atom(&part) {
+			return false
+		}
+		depth += strings.Count(part, "[") - strings.Count(part, "]")
+		name += part
+	}
+	*ptr = name
+	return true
+}
+
 func ExpectFlag(dec *imapwire.Decoder) (imap.Flag, error) {
 	isSystem := dec.Special('\\')
 	if isSystem && dec.Special('*') {
 		return imap.FlagWildcard, nil // flag-perm
 	}
 	var name string
-	if !dec.ExpectAtom(&name) {
+	if !dec.Expect(flagKeyword(dec, &name), "flag") {
 		return "", fmt.Errorf("in flag: %w", dec.Err())
 	}
 	if isSystem {
