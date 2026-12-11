@@ -48,7 +48,9 @@ var ErrDecoderMaxSize = fmt.Errorf("imapwire: max size exceeded")
 // There are multiple families of methods:
 //
 //   - Methods directly named after IMAP grammar elements attempt to decode
-//     said element, and return false if it's another element.
+//     said element, and return false if it's another element. If an error
+//     occurs while decoding the element, false is returned and the decoder
+//     error is set (see Err).
 //   - "Expect" methods do the same, but set the decoder error (see Err) on
 //     failure.
 type Decoder struct {
@@ -96,6 +98,9 @@ func (dec *Decoder) returnErr(err error) bool {
 }
 
 func (dec *Decoder) readByte() (byte, bool) {
+	if dec.err != nil {
+		return 0, false
+	}
 	if dec.MaxSize > 0 && dec.readBytes > dec.MaxSize {
 		return 0, dec.returnErr(ErrDecoderMaxSize)
 	}
@@ -279,6 +284,14 @@ func (dec *Decoder) DiscardLine() bool {
 	if dec.crlf {
 		return true
 	}
+
+	// Ignore any potential non-fatal decoder error when discarding the command
+	// line
+	prevErr := dec.err
+	dec.err = nil
+	defer func() {
+		dec.err = prevErr
+	}()
 
 	for {
 		b, ok := dec.readByte()
