@@ -40,6 +40,9 @@ func (err *DecoderExpectError) Error() string {
 	return fmt.Sprintf("imapwire: %v", err.Message)
 }
 
+// ErrDecoderMaxSize is returned when Decoder.MaxSize is exceeded.
+var ErrDecoderMaxSize = fmt.Errorf("imapwire: max size exceeded")
+
 // A Decoder reads IMAP data.
 //
 // There are multiple families of methods:
@@ -53,7 +56,7 @@ type Decoder struct {
 	// and needs to be fully buffered in memory.
 	CheckBufferedLiteralFunc func(size int64, nonSync bool) error
 	// MaxSize defines a maximum number of bytes to be read from the input.
-	// Literals are ignored.
+	// Literals are ignored. When exceeded, ErrDecoderMaxSize is returned.
 	MaxSize int64
 
 	r         *bufio.Reader
@@ -94,7 +97,7 @@ func (dec *Decoder) returnErr(err error) bool {
 
 func (dec *Decoder) readByte() (byte, bool) {
 	if dec.MaxSize > 0 && dec.readBytes > dec.MaxSize {
-		return 0, dec.returnErr(fmt.Errorf("imapwire: max size exceeded"))
+		return 0, dec.returnErr(ErrDecoderMaxSize)
 	}
 	dec.crlf = false
 	if dec.literal {
