@@ -23,19 +23,25 @@ func (c *Conn) handleEnable(dec *imapwire.Decoder) error {
 		return err
 	}
 
+	condStoreEnabling := false
 	var enabled []imap.Cap
 	for _, req := range requested {
 		switch req {
+		case imap.CapCondStore:
+			condStoreEnabling = true
+			fallthrough
 		case imap.CapIMAP4rev2, imap.CapUTF8Accept:
 			enabled = append(enabled, req)
 		}
 	}
 
-	c.mutex.Lock()
-	for _, e := range enabled {
-		c.enabled[e] = struct{}{}
+	c.enable(enabled...)
+
+	if condStoreEnabling {
+		if err := c.sendHighestModSeqIfSelected(); err != nil {
+			return err
+		}
 	}
-	c.mutex.Unlock()
 
 	enc := newResponseEncoder(c)
 	defer enc.end()
@@ -44,4 +50,17 @@ func (c *Conn) handleEnable(dec *imapwire.Decoder) error {
 		enc.SP().Atom(string(c))
 	}
 	return enc.CRLF()
+}
+
+func (c *Conn) enable(caps ...imap.Cap) bool {
+	hasNew := false
+	c.mutex.Lock()
+	for _, e := range caps {
+		if _, ok := c.enabled[e]; !ok {
+			hasNew = true
+		}
+		c.enabled[e] = struct{}{}
+	}
+	c.mutex.Unlock()
+	return hasNew
 }

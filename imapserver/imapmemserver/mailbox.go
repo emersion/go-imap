@@ -18,21 +18,23 @@ type Mailbox struct {
 	tracker     *imapserver.MailboxTracker
 	uidValidity uint32
 
-	mutex      sync.Mutex
-	name       string
-	subscribed bool
-	specialUse []imap.MailboxAttr
-	l          []*message
-	uidNext    imap.UID
+	mutex         sync.Mutex
+	name          string
+	subscribed    bool
+	specialUse    []imap.MailboxAttr
+	l             []*message
+	uidNext       imap.UID
+	highestModSeq uint64
 }
 
 // NewMailbox creates a new mailbox.
 func NewMailbox(name string, uidValidity uint32) *Mailbox {
 	return &Mailbox{
-		tracker:     imapserver.NewMailboxTracker(0),
-		uidValidity: uidValidity,
-		name:        name,
-		uidNext:     1,
+		tracker:       imapserver.NewMailboxTracker(0),
+		uidValidity:   uidValidity,
+		name:          name,
+		uidNext:       1,
+		highestModSeq: 1,
 	}
 }
 
@@ -98,6 +100,9 @@ func (mbox *Mailbox) statusDataLocked(options *imap.StatusOptions) *imap.StatusD
 		num := uint32(0)
 		data.NumRecent = &num
 	}
+	if options.HighestModSeq {
+		data.HighestModSeq = mbox.highestModSeq
+	}
 	return &data
 }
 
@@ -156,6 +161,10 @@ func (mbox *Mailbox) appendBytes(buf []byte, options *imap.AppendOptions) *imap.
 	msg.uid = mbox.uidNext
 	mbox.uidNext++
 
+	// highestModSeq is the last ModSeq used, 1 for empty mailbox.
+	mbox.highestModSeq++
+	msg.modSeq = mbox.highestModSeq
+
 	mbox.l = append(mbox.l, msg)
 	mbox.tracker.QueueNumMessages(uint32(len(mbox.l)))
 
@@ -178,7 +187,7 @@ func (mbox *Mailbox) SetSubscribed(subscribed bool) {
 	mbox.mutex.Unlock()
 }
 
-func (mbox *Mailbox) selectDataLocked() *imap.SelectData {
+func (mbox *Mailbox) selectDataLocked(options *imap.SelectOptions) *imap.SelectData {
 	flags := mbox.flagsLocked()
 
 	permanentFlags := make([]imap.Flag, len(flags))
@@ -189,7 +198,7 @@ func (mbox *Mailbox) selectDataLocked() *imap.SelectData {
 	// enabled by the client
 	firstUnseenSeqNum := mbox.firstUnseenSeqNumLocked()
 
-	return &imap.SelectData{
+	data := &imap.SelectData{
 		Flags:             flags,
 		PermanentFlags:    permanentFlags,
 		NumMessages:       uint32(len(mbox.l)),
@@ -197,6 +206,12 @@ func (mbox *Mailbox) selectDataLocked() *imap.SelectData {
 		UIDNext:           mbox.uidNext,
 		UIDValidity:       mbox.uidValidity,
 	}
+
+	if options != nil && options.CondStore {
+		data.HighestModSeq = mbox.highestModSeq
+	}
+
+	return data
 }
 
 func (mbox *Mailbox) firstUnseenSeqNumLocked() uint32 {
@@ -283,10 +298,11 @@ func (mbox *Mailbox) expungeLocked(expunged map[*message]struct{}) (seqNums []ui
 // NewView creates a new view into this mailbox.
 //
 // Callers must call MailboxView.Close once they are done with the mailbox view.
-func (mbox *Mailbox) NewView() *MailboxView {
+func (mbox *Mailbox) NewView(conn *imapserver.Conn) *MailboxView {
 	return &MailboxView{
 		Mailbox: mbox,
 		tracker: mbox.tracker.NewSession(),
+		conn:    conn,
 	}
 }
 
@@ -302,6 +318,7 @@ type MailboxView struct {
 	*Mailbox
 	tracker   *imapserver.SessionTracker
 	searchRes imap.UIDSet
+	conn      *imapserver.Conn
 }
 
 // Close releases the resources allocated for the mailbox view.
@@ -318,15 +335,27 @@ func (mbox *MailboxView) Fetch(w *imapserver.FetchWriter, numSet imap.NumSet, op
 		}
 	}
 
+	if options.ChangedSince != 0 || mbox.conn.EnabledCaps().Has(imap.CapCondStore) {
+		options.ModSeq = true
+	}
+
 	var err error
 	mbox.forEach(numSet, func(seqNum uint32, msg *message) {
 		if err != nil {
 			return
 		}
 
+		if options.ChangedSince != 0 && msg.modSeq <= options.ChangedSince {
+			return
+		}
+
 		if markSeen {
 			msg.flags[canonicalFlag(imap.FlagSeen)] = struct{}{}
-			mbox.Mailbox.tracker.QueueMessageFlags(seqNum, msg.uid, msg.flagList(), nil)
+
+			mbox.highestModSeq++
+			msg.modSeq = mbox.highestModSeq
+
+			mbox.Mailbox.tracker.QueueMessageFlags(seqNum, msg.uid, msg.flagList(), msg.modSeq, nil)
 		}
 
 		respWriter := w.CreateMessage(mbox.tracker.EncodeSeqNum(seqNum))
@@ -340,6 +369,8 @@ func (mbox *MailboxView) Search(numKind imapserver.NumKind, criteria *imap.Searc
 	defer mbox.mutex.Unlock()
 
 	mbox.staticSearchCriteria(criteria)
+
+	hasModSeq := criteria.HasModSeq()
 
 	var (
 		data   imap.SearchData
@@ -355,6 +386,10 @@ func (mbox *MailboxView) Search(numKind imapserver.NumKind, criteria *imap.Searc
 
 		// Always populate the UID set, since it may be saved later for SEARCHRES
 		uidSet.AddNum(msg.uid)
+
+		if hasModSeq && data.ModSeq < msg.modSeq {
+			data.ModSeq = msg.modSeq
+		}
 
 		var num uint32
 		switch numKind {
@@ -417,15 +452,48 @@ func (mbox *MailboxView) staticSearchCriteria(criteria *imap.SearchCriteria) {
 	}
 }
 
-func (mbox *MailboxView) Store(w *imapserver.FetchWriter, numSet imap.NumSet, flags *imap.StoreFlags, options *imap.StoreOptions) error {
+func (mbox *MailboxView) Store(w *imapserver.FetchWriter, numSet imap.NumSet, flags *imap.StoreFlags, options *imap.StoreOptions) (*imap.StoreData, error) {
+	data := &imap.StoreData{}
+
+	modifiedSeq := imap.SeqSet{}
+	modifiedUID := imap.UIDSet{}
+
+	fetchSet := imap.UIDSet{}
 	mbox.forEach(numSet, func(seqNum uint32, msg *message) {
+		if options.UnchangedSince != nil && msg.modSeq > *options.UnchangedSince {
+			modifiedSeq.AddNum(seqNum)
+			modifiedUID.AddNum(msg.uid)
+			return
+		}
+
 		msg.store(flags)
-		mbox.Mailbox.tracker.QueueMessageFlags(seqNum, msg.uid, msg.flagList(), mbox.tracker)
+
+		mbox.highestModSeq++
+		msg.modSeq = mbox.highestModSeq
+		fetchSet.AddNum(msg.uid)
+
+		mbox.Mailbox.tracker.QueueMessageFlags(seqNum, msg.uid, msg.flagList(), msg.modSeq, mbox.tracker)
 	})
-	if !flags.Silent {
-		return mbox.Fetch(w, numSet, &imap.FetchOptions{Flags: true})
+	if !flags.Silent || options.UnchangedSince != nil {
+		err := mbox.Fetch(w, fetchSet, &imap.FetchOptions{
+			// For use with UNCHANGEDSINCE, SILENT hides flag change only, MODSEQ MUST
+			// be returned.
+			Flags:  !flags.Silent,
+			ModSeq: options.UnchangedSince != nil || mbox.conn.EnabledCaps().Has(imap.CapCondStore),
+		})
+		if err != nil {
+			return nil, err
+		}
 	}
-	return nil
+
+	switch numSet.(type) {
+	case imap.SeqSet:
+		data.Modified = modifiedSeq
+	case imap.UIDSet:
+		data.Modified = modifiedUID
+	}
+
+	return data, nil
 }
 
 func (mbox *MailboxView) Poll(w *imapserver.UpdateWriter, allowExpunge bool) error {

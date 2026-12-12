@@ -40,9 +40,36 @@ func (c *Conn) handleStatus(dec *imapwire.Decoder) error {
 		return err
 	}
 
+	condStoreEnabling := false
+	if options.HighestModSeq {
+		condStoreEnabling = c.enable(imap.CapCondStore)
+		// If the mailbox is the one selected, sendHighestModSeqIfSelected will report HIGHESTMODSEQ
+		// second time - as an untagged OK. We MUST (per RFC) send the value twice
+		// but we can avoid the duplicate backend work by reusing the same value
+		// returned by session.Session, hence mailbox name check.
+		// XXX: This will break if mailbox RENAME will keep it selected under new name. Both IMAP4rev1
+		// and IMAP4rev2 RFC leave this undefined. Dovecot drops the connection in this case.
+		if condStoreEnabling && c.mailbox != mailbox {
+			if err := c.sendHighestModSeqIfSelected(); err != nil {
+				return err
+			}
+		}
+	}
+
 	data, err := c.session.Status(mailbox, &options)
 	if err != nil {
 		return err
+	}
+
+	if condStoreEnabling && c.mailbox == mailbox {
+		if data.HighestModSeq == 0 {
+			err = c.writeNoModSeq()
+		} else {
+			err = c.writeHighestModSeq(data.HighestModSeq)
+		}
+		if err != nil {
+			return err
+		}
 	}
 
 	return c.writeStatus(data, &options)
@@ -86,9 +113,40 @@ func (c *Conn) writeStatus(data *imap.StatusData, options *imap.StatusOptions) e
 	if options.NumRecent {
 		listEnc.Item().Atom("RECENT").SP().Number(*data.NumRecent)
 	}
+	if options.HighestModSeq {
+		listEnc.Item().Atom("HIGHESTMODSEQ").SP().ModSeq(data.HighestModSeq)
+	}
 	listEnc.End()
 
 	return enc.CRLF()
+}
+
+func (c *Conn) sendHighestModSeqIfSelected() error {
+	// works for SELECT (CONDSTORE) since it does ENABLE CONDSTORE before
+	// updating the state to Selected so no duplicate is created
+	if err := c.checkState(imap.ConnStateSelected); err != nil {
+		return nil
+	}
+
+	// Doing STATUS on a currently selected mailbox may be suboptimal
+	// and leads to inconsistency risks (depending on how backend handles it)
+	// but this avoids needing a separate method to request HighestModSeq
+	// for current mailbox.
+	status, err := c.session.Status(c.mailbox, &imap.StatusOptions{
+		HighestModSeq: true,
+	})
+	if err != nil {
+		return err
+	}
+
+	// HIGHESTMODSEQ 0 in STATUS response is same as NOMODSEQ in SELECT response
+	// so convert them.
+	// https://www.rfc-editor.org/info/rfc7162/#section-3.1.7
+
+	if status.HighestModSeq == 0 {
+		return c.writeNoModSeq()
+	}
+	return c.writeHighestModSeq(status.HighestModSeq)
 }
 
 func readStatusItem(dec *imapwire.Decoder, options *imap.StatusOptions) error {
@@ -115,6 +173,8 @@ func readStatusItem(dec *imapwire.Decoder, options *imap.StatusOptions) error {
 		options.DeletedStorage = true
 	case "RECENT":
 		options.NumRecent = true
+	case "HIGHESTMODSEQ":
+		options.HighestModSeq = true
 	default:
 		return &imap.Error{
 			Type: imap.StatusResponseTypeBad,
