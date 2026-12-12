@@ -1,6 +1,7 @@
 package imapserver
 
 import (
+	"fmt"
 	"strings"
 
 	"github.com/emersion/go-imap/v2"
@@ -39,6 +40,9 @@ func (c *Conn) handleStatus(dec *imapwire.Decoder) error {
 	if err := c.checkState(imap.ConnStateAuthenticated); err != nil {
 		return err
 	}
+	if err := c.checkStatusOptions(&options); err != nil {
+		return err
+	}
 
 	data, err := c.session.Status(mailbox, &options)
 	if err != nil {
@@ -48,7 +52,47 @@ func (c *Conn) handleStatus(dec *imapwire.Decoder) error {
 	return c.writeStatus(data, &options)
 }
 
+// checkStatusOptions refuses STATUS data items that depend on a capability
+// the connection does not advertise. DELETED-STORAGE requires
+// QUOTA=RES-STORAGE (RFC 9208 section 5.1).
+func (c *Conn) checkStatusOptions(options *imap.StatusOptions) error {
+	if options.DeletedStorage && !c.hasQuotaType(imap.QuotaResourceStorage) {
+		return &imap.Error{
+			Type: imap.StatusResponseTypeBad,
+			Text: "Unknown STATUS data item",
+		}
+	}
+	return nil
+}
+
+// checkStatusData returns an error if the session left out a requested
+// STATUS data item, so that writeStatus does not dereference a nil pointer.
+func checkStatusData(data *imap.StatusData, options *imap.StatusOptions) error {
+	var missing string
+	switch {
+	case options.NumMessages && data.NumMessages == nil:
+		missing = "MESSAGES"
+	case options.NumUnseen && data.NumUnseen == nil:
+		missing = "UNSEEN"
+	case options.NumDeleted && data.NumDeleted == nil:
+		missing = "DELETED"
+	case options.Size && data.Size == nil:
+		missing = "SIZE"
+	case options.DeletedStorage && data.DeletedStorage == nil:
+		missing = "DELETED-STORAGE"
+	case options.NumRecent && data.NumRecent == nil:
+		missing = "RECENT"
+	default:
+		return nil
+	}
+	return fmt.Errorf("imapserver: session did not return STATUS data item %v", missing)
+}
+
 func (c *Conn) writeStatus(data *imap.StatusData, options *imap.StatusOptions) error {
+	if err := checkStatusData(data, options); err != nil {
+		return err
+	}
+
 	enc := newResponseEncoder(c)
 	defer enc.end()
 
