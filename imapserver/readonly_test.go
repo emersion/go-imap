@@ -118,3 +118,70 @@ func TestReadOnlyRejectsWriteCommands(t *testing.T) {
 		})
 	}
 }
+
+type readOnlyFetchSession struct {
+	readOnlySession
+	options *imap.FetchOptions
+}
+
+func (s *readOnlyFetchSession) Fetch(w *FetchWriter, numSet imap.NumSet, options *imap.FetchOptions) error {
+	s.options = options
+	return nil
+}
+
+func TestReadOnlyFetchDoesNotSetSeen(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+	}{
+		{name: "BODY", input: " 1 BODY[]\r\n"},
+		{name: "BODY TEXT", input: " 1 BODY[TEXT]\r\n"},
+		{name: "RFC822", input: " 1 RFC822\r\n"},
+		{name: "RFC822.TEXT", input: " 1 RFC822.TEXT\r\n"},
+		{name: "BINARY", input: " 1 BINARY[1]\r\n"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			sess := &readOnlyFetchSession{}
+			dec := imapwire.NewDecoder(bufio.NewReader(strings.NewReader(tc.input)), imapwire.ConnSideServer)
+			c := &Conn{state: imap.ConnStateSelected, readOnly: true, session: sess}
+
+			if err := c.handleFetch(dec, NumKindSeq); err != nil {
+				t.Fatalf("handleFetch returned error: %v", err)
+			}
+			if sess.options == nil {
+				t.Fatal("session.Fetch was not called")
+			}
+			if len(sess.options.BodySection) == 0 && len(sess.options.BinarySection) == 0 {
+				t.Fatal("no body sections were parsed")
+			}
+			for _, bs := range sess.options.BodySection {
+				if !bs.Peek {
+					t.Error("body section is not marked as PEEK in read-only mode")
+				}
+			}
+			for _, bs := range sess.options.BinarySection {
+				if !bs.Peek {
+					t.Error("binary section is not marked as PEEK in read-only mode")
+				}
+			}
+		})
+	}
+}
+
+func TestReadWriteFetchKeepsSeenUpdate(t *testing.T) {
+	sess := &readOnlyFetchSession{}
+	dec := imapwire.NewDecoder(bufio.NewReader(strings.NewReader(" 1 BODY[]\r\n")), imapwire.ConnSideServer)
+	c := &Conn{state: imap.ConnStateSelected, session: sess}
+
+	if err := c.handleFetch(dec, NumKindSeq); err != nil {
+		t.Fatalf("handleFetch returned error: %v", err)
+	}
+	if sess.options == nil || len(sess.options.BodySection) != 1 {
+		t.Fatal("expected one body section")
+	}
+	if sess.options.BodySection[0].Peek {
+		t.Error("body section was marked as PEEK in read-write mode")
+	}
+}
