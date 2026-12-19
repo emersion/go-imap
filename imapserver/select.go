@@ -7,6 +7,19 @@ import (
 	"github.com/emersion/go-imap/v2/internal/imapwire"
 )
 
+var errReadOnly = &imap.Error{
+	Type: imap.StatusResponseTypeNo,
+	Code: "READ-ONLY",
+	Text: "Mailbox is read-only",
+}
+
+func (c *Conn) checkReadOnly() error {
+	if c.readOnly {
+		return errReadOnly
+	}
+	return nil
+}
+
 func (c *Conn) handleSelect(tag string, dec *imapwire.Decoder, readOnly bool) error {
 	var mailbox string
 	if !dec.ExpectSP() || !dec.ExpectMailbox(&mailbox) || !dec.ExpectCRLF() {
@@ -71,7 +84,6 @@ func (c *Conn) handleSelect(tag string, dec *imapwire.Decoder, readOnly bool) er
 
 	c.state = imap.ConnStateSelected
 	c.readOnly = readOnly || data.ReadOnly
-	// TODO: forbid write commands in read-only mode
 
 	var (
 		cmdName string
