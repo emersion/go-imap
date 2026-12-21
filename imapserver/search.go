@@ -75,14 +75,26 @@ func (c *Conn) handleSearch(tag string, dec *imapwire.Decoder, numKind NumKind) 
 		return err
 	}
 
-	// If no return option is specified, ALL is assumed
+	onlySave := false
+	// If no return option is specified, ALL is assumed, SAVE is also a return option that excludes ALL.
 	if !options.ReturnMin && !options.ReturnMax && !options.ReturnAll && !options.ReturnCount {
-		options.ReturnAll = true
+		if !options.ReturnSave {
+			options.ReturnAll = true
+		} else {
+			onlySave = true
+		}
 	}
 
 	data, err := c.session.Search(numKind, &criteria, &options)
 	if err != nil {
 		return err
+	}
+
+	if onlySave {
+		// RFC 9051 6.4.4:
+		// In absence of any other SEARCH result option, the SAVE result option also suppresses
+		// any ESEARCH response that would have been otherwise returned by the SEARCH command.
+		return nil
 	}
 
 	if c.enabled.Has(imap.CapIMAP4rev2) || extended {
