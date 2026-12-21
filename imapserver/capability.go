@@ -40,10 +40,14 @@ func (c *Conn) availableCaps() []imap.Cap {
 	}
 
 	if available.Has(imap.CapIMAP4rev1) {
-		caps = append(caps, []imap.Cap{
-			imap.CapSASLIR,
-			imap.CapLiteralMinus,
-		}...)
+		caps = append(caps, imap.CapSASLIR)
+
+		// https://www.rfc-editor.org/info/rfc7888/#section-5
+		// "IMAP servers MUST NOT advertise both of these capabilities at the same time"
+		// so we skip LITERAL- if we would add LITERAL+ below.
+		if c.state != imap.ConnStateAuthenticated && c.state != imap.ConnStateSelected && !available.Has(imap.CapLiteralPlus) {
+			caps = append(caps, imap.CapLiteralMinus)
+		}
 	}
 	if c.canStartTLS() {
 		caps = append(caps, imap.CapStartTLS)
