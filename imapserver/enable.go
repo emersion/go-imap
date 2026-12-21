@@ -19,6 +19,16 @@ func (c *Conn) handleEnable(dec *imapwire.Decoder) error {
 		return dec.Err()
 	}
 
+	if len(requested) == 0 {
+		// Grammar requires at least one capability:
+		// command-any   =/ "ENABLE" 1*(SP capability)
+		return &imap.Error{
+			Type: imap.StatusResponseTypeBad,
+			Code: imap.ResponseCodeClientBug,
+			Text: "ENABLE requires at least one capability",
+		}
+	}
+
 	if err := c.checkState(imap.ConnStateAuthenticated); err != nil {
 		return err
 	}
