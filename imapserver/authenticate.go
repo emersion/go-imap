@@ -27,7 +27,11 @@ func (c *Conn) handleAuthenticate(tag string, dec *imapwire.Decoder) error {
 		var err error
 		initialResp, err = internal.DecodeSASL(initialRespStr)
 		if err != nil {
-			return err
+			// Same BAD response as regular SASL parse error.
+			return &imap.Error{
+				Type: imap.StatusResponseTypeBad,
+				Text: "Malformed SASL response",
+			}
 		}
 	}
 
