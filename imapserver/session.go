@@ -65,6 +65,9 @@ type Session interface {
 	//
 	// LSUB is deprecated in IMAP4rev2 and is served by calling List with
 	// SelectSubscribed and SelectRecursiveMatch set.
+	//
+	// Backend is expected to correctly empty patterns list (special case for LIST to
+	// return path delimiter), and "" patterns (ignored for extended LIST).
 	List(w *ListWriter, ref string, patterns []string, options *imap.ListOptions) error
 	Status(mailbox string, options *imap.StatusOptions) (*imap.StatusData, error)
 	Append(mailbox string, r imap.LiteralReader, options *imap.AppendOptions) (*imap.AppendData, error)
