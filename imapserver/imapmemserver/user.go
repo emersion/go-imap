@@ -81,6 +81,9 @@ func (u *User) List(w *imapserver.ListWriter, ref string, patterns []string, opt
 	for name, mbox := range u.mailboxes {
 		match := false
 		for _, pattern := range patterns {
+			if pattern == "" {
+				continue
+			}
 			match = imapserver.MatchList(name, mailboxDelim, ref, pattern)
 			if match {
 				break
