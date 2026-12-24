@@ -70,6 +70,7 @@ func (c *Conn) handleAppend(tag string, dec *imapwire.Decoder) error {
 	}
 
 	if lit.Size() > appendLimit {
+		discardRejectedLiteral(dec, lit, nonSync)
 		return &imap.Error{
 			Type: imap.StatusResponseTypeNo,
 			Code: imap.ResponseCodeTooBig,
@@ -77,6 +78,7 @@ func (c *Conn) handleAppend(tag string, dec *imapwire.Decoder) error {
 		}
 	}
 	if err := c.acceptLiteral(lit.Size(), nonSync); err != nil {
+		discardRejectedLiteral(dec, lit, nonSync)
 		return err
 	}
 
@@ -120,4 +122,19 @@ func (c *Conn) writeAppendOK(tag string, data *imap.AppendData) error {
 	}
 	enc.Text("APPEND completed")
 	return enc.CRLF()
+}
+
+// discardRejectedLiteral leaves the decoder in a state where the rest of the
+// command line can be discarded after a literal has been rejected.
+//
+// A rejected synchronizing literal is never sent by the client, so the decoder
+// only has to stop tracking it. A non-synchronizing literal is sent
+// unconditionally, so its payload has to be consumed.
+func discardRejectedLiteral(dec *imapwire.Decoder, lit *imapwire.LiteralReader, nonSync bool) {
+	if nonSync {
+		io.Copy(io.Discard, lit)
+		dec.CRLF()
+	} else {
+		lit.Cancel()
+	}
 }

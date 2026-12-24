@@ -688,6 +688,16 @@ func (lit *LiteralReader) Read(b []byte) (int, error) {
 	return n, err
 }
 
+// Cancel aborts the literal without reading it, and marks the decoder as no
+// longer being inside a literal.
+//
+// It must only be used for synchronizing literals: a non-synchronizing
+// literal's payload is sent unconditionally by the client, so it needs to be
+// read or discarded instead.
+func (lit *LiteralReader) Cancel() {
+	lit.cancel()
+}
+
 func (lit *LiteralReader) cancel() {
 	if lit.dec == nil {
 		return
