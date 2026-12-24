@@ -8,7 +8,8 @@ import (
 // Move sends a MOVE command.
 //
 // If the server doesn't support IMAP4rev2 nor the MOVE extension, a fallback
-// with COPY + STORE + EXPUNGE commands is used.
+// with COPY + STORE + EXPUNGE commands is used. In this case, Move blocks until
+// the COPY command has completed.
 func (c *Client) Move(numSet imap.NumSet, mailbox string) *MoveCommand {
 	// If the server doesn't support MOVE, fallback to [UID] COPY,
 	// [UID] STORE +FLAGS.SILENT \Deleted and [UID] EXPUNGE
@@ -23,6 +24,12 @@ func (c *Client) Move(numSet imap.NumSet, mailbox string) *MoveCommand {
 	enc.end()
 
 	if cmdName == "COPY" {
+		// Don't pipeline STORE and EXPUNGE: the server would still delete the
+		// messages if COPY fails
+		if err := cmd.wait(); err != nil {
+			return cmd // the error is returned by MoveCommand.Wait
+		}
+
 		cmd.store = c.Store(numSet, &imap.StoreFlags{
 			Op:     imap.StoreFlagsAdd,
 			Silent: true,
