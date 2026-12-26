@@ -32,3 +32,17 @@ func TestStatus(t *testing.T) {
 		t.Errorf("Status() = %#v but want %#v", data, want)
 	}
 }
+
+func TestStatus_inboxCaseFolding(t *testing.T) {
+	client, server := newClientServerPair(t, imap.ConnStateAuthenticated)
+	defer client.Close()
+	defer server.Close()
+
+	options := imap.StatusOptions{NumMessages: true}
+	data, err := client.Status("inBoX", &options).Wait()
+	if err != nil {
+		t.Fatalf("Status() = %v", err)
+	} else if data.Mailbox != "INBOX" {
+		t.Errorf("StatusData.Mailbox = %#v but want %#v", data.Mailbox, "INBOX")
+	}
+}

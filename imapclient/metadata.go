@@ -3,6 +3,7 @@ package imapclient
 import (
 	"fmt"
 
+	"github.com/emersion/go-imap/v2/internal"
 	"github.com/emersion/go-imap/v2/internal/imapwire"
 )
 
@@ -110,7 +111,7 @@ func (c *Client) handleMetadata() error {
 
 	cmd := c.findPendingCmdFunc(func(anyCmd command) bool {
 		cmd, ok := anyCmd.(*GetMetadataCommand)
-		return ok && cmd.mailbox == data.Mailbox
+		return ok && internal.MailboxEqual(cmd.mailbox, data.Mailbox)
 	})
 	if cmd != nil && len(data.EntryValues) > 0 {
 		cmd := cmd.(*GetMetadataCommand)

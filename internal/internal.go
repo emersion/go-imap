@@ -206,3 +206,7 @@ func canonicalCap(s string) imap.Cap {
 	}
 	return imap.Cap(strings.ToUpper(s))
 }
+
+func MailboxEqual(a, b string) bool {
+	return imapwire.CanonicalMailbox(a) == imapwire.CanonicalMailbox(b)
+}

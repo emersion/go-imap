@@ -5,6 +5,7 @@ package imapwire
 
 import (
 	"fmt"
+	"strings"
 )
 
 // ConnSide describes the side of a connection: client or server.
@@ -44,4 +45,11 @@ func (cont *ContinuationRequest) Done(text string) {
 func (cont *ContinuationRequest) Wait() (string, error) {
 	<-cont.done
 	return cont.text, cont.err
+}
+
+func CanonicalMailbox(name string) string {
+	if strings.EqualFold(name, "INBOX") {
+		return "INBOX"
+	}
+	return name
 }

@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	"github.com/emersion/go-imap/v2"
+	"github.com/emersion/go-imap/v2/internal"
 	"github.com/emersion/go-imap/v2/internal/imapwire"
 )
 
@@ -91,7 +92,7 @@ func (c *Client) handleQuotaRoot() error {
 		if !ok {
 			return false
 		}
-		return cmd.mailbox == mailbox
+		return internal.MailboxEqual(cmd.mailbox, mailbox)
 	})
 	if cmd != nil {
 		cmd := cmd.(*GetQuotaRootCommand)

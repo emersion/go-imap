@@ -547,17 +547,13 @@ func (dec *Decoder) ExpectMailbox(ptr *string) bool {
 	if !dec.ExpectAString(&name) {
 		return false
 	}
-	if strings.EqualFold(name, "INBOX") {
-		*ptr = "INBOX"
-		return true
-	}
 	name, err := utf7.Decode(name)
 	if err != nil {
 		return dec.returnErr(&DecoderExpectError{
 			Message: fmt.Sprintf("invalid mailbox name: %v", err),
 		})
 	}
-	*ptr = name
+	*ptr = CanonicalMailbox(name)
 	return true
 }
 
