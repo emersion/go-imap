@@ -83,6 +83,18 @@ func (c *Conn) handleFetch(dec *imapwire.Decoder, numKind NumKind) error {
 		return err
 	}
 
+	// Fetching a body section would set the \Seen flag, which isn't allowed for
+	// a read-only mailbox. Treat all body sections as PEEK so backends don't
+	// modify flags.
+	if c.readOnly {
+		for _, bs := range options.BodySection {
+			bs.Peek = true
+		}
+		for _, bs := range options.BinarySection {
+			bs.Peek = true
+		}
+	}
+
 	if numKind == NumKindUID {
 		options.UID = true
 	}
