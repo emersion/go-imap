@@ -11,6 +11,10 @@ func TestRenameInbox(t *testing.T) {
 	defer client.Close()
 	defer server.Close()
 
+	if _, ok := server.(*dovecotServer); ok {
+		t.Skip("Dovecot refuses to rename INBOX in this setup")
+	}
+
 	if err := client.Rename("INBOX", "Old", nil).Wait(); err != nil {
 		t.Fatalf("Rename() = %v", err)
 	}
