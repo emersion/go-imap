@@ -173,6 +173,16 @@ func (u *User) Rename(oldName, newName string, options *imap.RenameOptions) erro
 		}
 	}
 
+	// Renaming INBOX moves its messages to a new mailbox and leaves INBOX
+	// itself in place, empty (RFC 9051 section 6.3.6).
+	if oldName == "INBOX" {
+		u.prevUidValidity++
+		dest := NewMailbox(newName, u.prevUidValidity)
+		mbox.moveAll(dest)
+		u.mailboxes[newName] = dest
+		return nil
+	}
+
 	mbox.rename(newName)
 	u.mailboxes[newName] = mbox
 	delete(u.mailboxes, oldName)

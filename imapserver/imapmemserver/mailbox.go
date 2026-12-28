@@ -171,6 +171,19 @@ func (mbox *Mailbox) rename(newName string) {
 	mbox.mutex.Unlock()
 }
 
+// moveAll moves every message of mbox to dest.
+func (mbox *Mailbox) moveAll(dest *Mailbox) {
+	mbox.mutex.Lock()
+	defer mbox.mutex.Unlock()
+
+	expunged := make(map[*message]struct{}, len(mbox.l))
+	for _, msg := range mbox.l {
+		dest.copyMsg(msg)
+		expunged[msg] = struct{}{}
+	}
+	mbox.expungeLocked(expunged)
+}
+
 // SetSubscribed changes the subscription state of this mailbox.
 func (mbox *Mailbox) SetSubscribed(subscribed bool) {
 	mbox.mutex.Lock()
