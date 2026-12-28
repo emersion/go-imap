@@ -45,3 +45,80 @@ func TestExpectMailboxInvalidUTF7(t *testing.T) {
 	}
 	expectDecoderExpectError(t, dec)
 }
+
+func TestNIL(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+		want  bool
+		// rest is the token left in the stream after the probe.
+		rest       string
+		restQuoted bool
+	}{
+		{
+			name:  "NIL",
+			input: "NIL)",
+			want:  true,
+			rest:  ")",
+		},
+		{
+			name:  "NIL at end of input",
+			input: "NIL",
+			want:  true,
+		},
+		{
+			name:  "atom sharing the NIL prefix",
+			input: "NILLY ",
+			want:  false,
+			rest:  "NILLY",
+		},
+		{
+			name:  "lowercase nil is an atom",
+			input: "nil ",
+			want:  false,
+			rest:  "nil",
+		},
+		{
+			name:       "quoted string",
+			input:      `"x"`,
+			want:       false,
+			rest:       "x",
+			restQuoted: true,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			dec := newTestDecoder(tc.input)
+
+			if got := dec.NIL(); got != tc.want {
+				t.Errorf("NIL() = %v, want %v", got, tc.want)
+			}
+			if err := dec.Err(); err != nil {
+				t.Fatalf("NIL() left the decoder in an error state: %v", err)
+			}
+
+			// A failed probe must not consume anything: callers fall back to
+			// String/Atom on the same token.
+			var rest string
+			switch {
+			case tc.rest == "":
+			case tc.restQuoted:
+				if !dec.String(&rest) {
+					t.Fatalf("String after NIL(): %v", dec.Err())
+				}
+			case tc.want:
+				if !dec.Special(')') {
+					t.Fatalf("expected %q after NIL(): %v", tc.rest, dec.Err())
+				}
+				rest = ")"
+			default:
+				if !dec.Atom(&rest) {
+					t.Fatalf("Atom after NIL(): %v", dec.Err())
+				}
+			}
+			if tc.rest != "" && rest != tc.rest {
+				t.Errorf("token after NIL() = %q, want %q", rest, tc.rest)
+			}
+		})
+	}
+}

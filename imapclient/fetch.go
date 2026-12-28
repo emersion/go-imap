@@ -1170,6 +1170,15 @@ func readBodyFldParam(dec *imapwire.Decoder, options *Options) (map[string]strin
 	)
 	err := dec.ExpectNList(func() error {
 		var s string
+		if k != "" && dec.NIL() {
+			// Some servers (e.g. mail.ru) send NIL instead of a parameter value:
+			// ("boundary" NIL). RFC 3501 and RFC 9051 only allow NIL for the whole
+			// list, but erroring out here discards the entire FETCH response, which
+			// leaves clients with an empty mailbox instead of one odd part. Drop the
+			// pair: the name is known, the value isn't.
+			k = ""
+			return nil
+		}
 		if !dec.ExpectString(&s) {
 			return dec.Err()
 		}

@@ -223,9 +223,36 @@ func (dec *Decoder) ExpectAtom(ptr *string) bool {
 	return dec.Expect(dec.Atom(ptr), "atom")
 }
 
+// NIL decodes NIL. Unlike ExpectNIL, it leaves the decoder usable when the next
+// token isn't NIL: the token is only consumed on success, so a caller with an
+// else branch can keep decoding it.
+func (dec *Decoder) NIL() bool {
+	if dec.err != nil || dec.literal {
+		return false
+	}
+
+	// Peek rather than decode: the reader can only rewind a single byte, so an
+	// Atom that turns out not to be NIL could not be handed back.
+	b, err := dec.r.Peek(3)
+	if err != nil || string(b) != "NIL" {
+		return false
+	}
+	if b, err := dec.r.Peek(4); err == nil && IsAtomChar(b[3]) {
+		return false // a longer atom that merely starts with NIL
+	}
+
+	// Consume byte by byte: Atom would read ahead past NIL and fail at the end of
+	// the input, and the rewind is limited to a single byte.
+	for i := 0; i < len("NIL"); i++ {
+		if _, ok := dec.readByte(); !ok {
+			return false
+		}
+	}
+	return true
+}
+
 func (dec *Decoder) ExpectNIL() bool {
-	var s string
-	return dec.ExpectAtom(&s) && dec.Expect(s == "NIL", "NIL")
+	return dec.Expect(dec.NIL(), "NIL")
 }
 
 func (dec *Decoder) Special(b byte) bool {
