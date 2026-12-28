@@ -317,6 +317,12 @@ func (mbox *MailboxView) Fetch(w *imapserver.FetchWriter, numSet imap.NumSet, op
 			break
 		}
 	}
+	for _, bs := range options.BinarySection {
+		if !bs.Peek {
+			markSeen = true
+			break
+		}
+	}
 
 	var err error
 	mbox.forEach(numSet, func(seqNum uint32, msg *message) {

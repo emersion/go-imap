@@ -1,6 +1,7 @@
 package imapclient_test
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -64,5 +65,38 @@ func TestFetchPartialOffsetEcho(t *testing.T) {
 	}
 	if messages[0].FindBodySection(bodySection) == nil {
 		t.Errorf("FindBodySection() = nil, want the section the client asked for")
+	}
+}
+
+func TestFetchBinarySectionSetsSeen(t *testing.T) {
+	for _, peek := range []bool{false, true} {
+		t.Run(fmt.Sprintf("peek=%v", peek), func(t *testing.T) {
+			client, server := newClientServerPair(t, imap.ConnStateSelected)
+			defer client.Close()
+			defer server.Close()
+
+			seqSet := imap.SeqSetNum(1)
+			fetchOptions := &imap.FetchOptions{
+				BinarySection: []*imap.FetchItemBinarySection{{Peek: peek}},
+			}
+			if _, err := client.Fetch(seqSet, fetchOptions).Collect(); err != nil {
+				t.Fatalf("Fetch() = %v", err)
+			}
+
+			messages, err := client.Fetch(seqSet, &imap.FetchOptions{Flags: true}).Collect()
+			if err != nil {
+				t.Fatalf("Fetch() = %v", err)
+			} else if len(messages) != 1 {
+				t.Fatalf("len(messages) = %v, want 1", len(messages))
+			}
+
+			seen := false
+			for _, flag := range messages[0].Flags {
+				seen = seen || strings.EqualFold(string(flag), string(imap.FlagSeen))
+			}
+			if seen == peek {
+				t.Errorf("\\Seen set = %v, want %v (flags: %v)", seen, !peek, messages[0].Flags)
+			}
+		})
 	}
 }
