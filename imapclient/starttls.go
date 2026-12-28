@@ -18,8 +18,15 @@ func (c *Client) startTLS(config *tls.Config) error {
 		upgradeDone: upgradeDone,
 	}
 	enc := c.beginCommand("STARTTLS", cmd)
-	enc.flush()
 	defer enc.end()
+
+	// Some servers discard commands received before their greeting, so wait for
+	// it before sending. The encoder lock is already held, which prevents any
+	// other command from being sent before STARTTLS.
+	if err := c.WaitGreeting(); err != nil {
+		return err
+	}
+	enc.flush()
 
 	// Once a client issues a STARTTLS command, it MUST NOT issue further
 	// commands until a server response is seen and the TLS negotiation is
