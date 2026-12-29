@@ -64,12 +64,30 @@ func (c *Conn) handleAppend(tag string, dec *imapwire.Decoder) error {
 		return err
 	}
 
+	if err := c.checkState(imap.ConnStateAuthenticated); err != nil {
+		if !nonSync {
+			lit.Cancel()
+			return err
+		}
+		if lit.Size() <= 4096 {
+			if _, copyErr := io.Copy(io.Discard, lit); copyErr == nil {
+				if dataExt == "" || dec.Special(')') {
+					dec.CRLF()
+				}
+			}
+		}
+		return err
+	}
+
 	appendLimit := int64(defaultAppendLimit)
 	if appendLimitSession, ok := c.session.(SessionAppendLimit); ok {
 		appendLimit = int64(appendLimitSession.AppendLimit())
 	}
 
 	if lit.Size() > appendLimit {
+		if !nonSync {
+			lit.Cancel()
+		}
 		return &imap.Error{
 			Type: imap.StatusResponseTypeNo,
 			Code: imap.ResponseCodeTooBig,
@@ -82,12 +100,6 @@ func (c *Conn) handleAppend(tag string, dec *imapwire.Decoder) error {
 
 	c.setReadTimeout(literalReadTimeout)
 	defer c.setReadTimeout(cmdReadTimeout)
-
-	if err := c.checkState(imap.ConnStateAuthenticated); err != nil {
-		io.Copy(io.Discard, lit)
-		dec.CRLF()
-		return err
-	}
 
 	data, appendErr := c.session.Append(mailbox, lit, &options)
 	if _, discardErr := io.Copy(io.Discard, lit); discardErr != nil {
