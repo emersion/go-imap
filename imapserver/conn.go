@@ -219,8 +219,10 @@ func (c *Conn) readCommand(dec *imapwire.Decoder) error {
 	sendOK := true
 	var err error
 	switch name {
-	case "NOOP", "CHECK":
+	case "NOOP":
 		err = c.handleNoop(dec)
+	case "CHECK":
+		err = c.handleCheck(dec)
 	case "LOGOUT":
 		err = c.handleLogout(dec)
 	case "CAPABILITY":
@@ -349,6 +351,13 @@ func (c *Conn) handleNoop(dec *imapwire.Decoder) error {
 		return dec.Err()
 	}
 	return nil
+}
+
+func (c *Conn) handleCheck(dec *imapwire.Decoder) error {
+	if !dec.ExpectCRLF() {
+		return dec.Err()
+	}
+	return c.checkState(imap.ConnStateSelected)
 }
 
 func (c *Conn) handleLogout(dec *imapwire.Decoder) error {
