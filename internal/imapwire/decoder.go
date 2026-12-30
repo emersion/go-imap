@@ -432,6 +432,9 @@ func (dec *Decoder) Quoted(ptr *string) bool {
 			if !ok {
 				return false
 			}
+			if !dec.Expect(ch == '"' || ch == '\\', "quoted-specials") {
+				return false
+			}
 		}
 
 		sb.WriteByte(ch)

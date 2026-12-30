@@ -45,3 +45,25 @@ func TestExpectMailboxInvalidUTF7(t *testing.T) {
 	}
 	expectDecoderExpectError(t, dec)
 }
+
+func TestQuotedInvalidEscape(t *testing.T) {
+	dec := newTestDecoder(`"a\nb"` + "\r\n")
+
+	var s string
+	if dec.Quoted(&s) {
+		t.Fatalf("Quoted() = true (%q), want false for an invalid escape sequence", s)
+	}
+	expectDecoderExpectError(t, dec)
+}
+
+func TestQuotedValidEscapes(t *testing.T) {
+	dec := newTestDecoder(`"a\"b\\c"` + "\r\n")
+
+	var s string
+	if !dec.Quoted(&s) {
+		t.Fatalf("Quoted() = false, want true (decoder error: %v)", dec.Err())
+	}
+	if want := `a"b\c`; s != want {
+		t.Errorf("Quoted() = %q, want %q", s, want)
+	}
+}
