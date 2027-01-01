@@ -234,7 +234,15 @@ func readListMailbox(dec *imapwire.Decoder) (string, error) {
 			return "", dec.Err()
 		}
 	}
-	return utf7.Decode(mailbox)
+	mailbox, err := utf7.Decode(mailbox)
+	if err != nil {
+		return "", &imap.Error{
+			Type: imap.StatusResponseTypeBad,
+			Code: imap.ResponseCodeClientBug,
+			Text: "Invalid mailbox name: " + err.Error(),
+		}
+	}
+	return mailbox, nil
 }
 
 func isListChar(ch byte) bool {
