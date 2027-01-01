@@ -1,7 +1,6 @@
 package imapmemserver
 
 import (
-	"bytes"
 	"sort"
 	"sync"
 	"time"
@@ -90,6 +89,17 @@ func (mbox *Mailbox) statusDataLocked(options *imap.StatusOptions) *imap.StatusD
 		num := mbox.countByFlagLocked(imap.FlagDeleted)
 		data.NumDeleted = &num
 	}
+	if options.DeletedStorage {
+		var size int64
+		for _, msg := range mbox.l {
+			if _, ok := msg.flags[canonicalFlag(imap.FlagDeleted)]; ok {
+				size += int64(len(msg.buf))
+			}
+		}
+		// In units of 1024 octets, like the STORAGE resource
+		units := quotaStorageUnits(size)
+		data.DeletedStorage = &units
+	}
 	if options.Size {
 		size := mbox.sizeLocked()
 		data.Size = &size
@@ -117,14 +127,6 @@ func (mbox *Mailbox) sizeLocked() int64 {
 		size += int64(len(msg.buf))
 	}
 	return size
-}
-
-func (mbox *Mailbox) appendLiteral(r imap.LiteralReader, options *imap.AppendOptions) (*imap.AppendData, error) {
-	var buf bytes.Buffer
-	if _, err := buf.ReadFrom(r); err != nil {
-		return nil, err
-	}
-	return mbox.appendBytes(buf.Bytes(), options), nil
 }
 
 func (mbox *Mailbox) copyMsg(msg *message) *imap.AppendData {
