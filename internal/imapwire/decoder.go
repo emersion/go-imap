@@ -615,7 +615,7 @@ func (dec *Decoder) Literal(ptr *string) bool {
 			// If literal is non-synchronizing, we can't cancel it: the client
 			// will send it unconditionally
 			if !nonSync {
-				lit.cancel()
+				lit.Cancel()
 			}
 			return dec.returnErr(err)
 		}
@@ -679,12 +679,12 @@ func (lit *LiteralReader) Size() int64 {
 func (lit *LiteralReader) Read(b []byte) (int, error) {
 	n, err := lit.r.Read(b)
 	if err == io.EOF {
-		lit.cancel()
+		lit.Cancel()
 	}
 	return n, err
 }
 
-func (lit *LiteralReader) cancel() {
+func (lit *LiteralReader) Cancel() {
 	if lit.dec == nil {
 		return
 	}
