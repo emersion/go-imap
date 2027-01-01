@@ -161,7 +161,7 @@ func TestEncodeNotifyOptions(t *testing.T) {
 					},
 				},
 			},
-			expected: " SET (STATUS) (SELECTED (MessageNew MessageExpunge))\r\n",
+			expected: " SET STATUS (SELECTED (MessageNew MessageExpunge))\r\n",
 		},
 		{
 			name: "MultipleItems",
@@ -251,7 +251,7 @@ func TestEncodeNotifyOptions(t *testing.T) {
 					},
 				},
 			},
-			expected: ` SET (STATUS) (SELECTED (MessageNew MessageExpunge)) (SUBTREE (INBOX) (MessageNew)) (("Drafts" "Sent") (FlagChange))` + "\r\n",
+			expected: ` SET STATUS (SELECTED (MessageNew MessageExpunge)) (SUBTREE (INBOX) (MessageNew)) (("Drafts" "Sent") (FlagChange))` + "\r\n",
 		},
 		{
 			name: "MailboxWithSpecialChars",
