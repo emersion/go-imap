@@ -42,9 +42,8 @@ func encodeNotifyOptions(enc *imapwire.Encoder, options *imap.NotifyOptions) err
 	enc.SP().Atom("SET")
 
 	if options.Status {
-		enc.SP().List(1, func(i int) {
-			enc.Atom("STATUS")
-		})
+		// RFC 5465: status-indicator = SP "STATUS" (not a parenthesized list).
+		enc.SP().Atom("STATUS")
 	}
 
 	for _, item := range options.Items {
