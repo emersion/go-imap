@@ -229,21 +229,209 @@ func ExtractEnvelope(h textproto.Header) *imap.Envelope {
 }
 
 func parseAddressList(mh mail.Header, k string) []imap.Address {
-	// TODO: handle groups
-	addrs, _ := mh.AddressList(k)
+	v := mh.Get(k)
+	if v == "" {
+		return nil
+	}
+
+	// An RFC 5322 group is represented in an IMAP envelope by a start of
+	// group marker (the group name in Mailbox, Host empty), its members,
+	// and an end of group marker (both Mailbox and Host empty). The
+	// standard address list parser flattens groups, so scan the top-level
+	// structure here and parse each mailbox on its own.
 	var l []imap.Address
-	for _, addr := range addrs {
-		mailbox, host, ok := strings.Cut(addr.Address, "@")
-		if !ok {
+	i := 0
+	for {
+		i = skipCFWS(v, i)
+		if i >= len(v) {
+			break
+		}
+		if v[i] == ',' {
+			// Empty entry in obs-addr-list.
+			i++
 			continue
 		}
-		l = append(l, imap.Address{
-			Name:    addr.Name,
-			Mailbox: mailbox,
-			Host:    host,
-		})
+
+		if sep := indexTopLevel(v, i, ":,;"); sep >= 0 && v[sep] == ':' {
+			// group = display-name ":" [group-list] ";" [CFWS]
+			if name := strings.TrimSpace(v[i:sep]); name != "" {
+				l = append(l, imap.Address{Mailbox: decodePhrase(name)})
+			}
+			i = sep + 1
+			for {
+				i = skipCFWS(v, i)
+				if i >= len(v) {
+					// Missing ";": close the group at end of input.
+					l = append(l, imap.Address{})
+					return l
+				}
+				end := indexTopLevel(v, i, ",;")
+				if end < 0 {
+					end = len(v)
+				}
+				if member := strings.TrimSpace(v[i:end]); member != "" {
+					if addr, ok := parseMailbox(member); ok {
+						l = append(l, addr)
+					}
+				}
+				if end >= len(v) {
+					l = append(l, imap.Address{})
+					return l
+				}
+				i = end + 1
+				if v[end] == ';' {
+					l = append(l, imap.Address{})
+					break
+				}
+			}
+			continue
+		}
+
+		end := indexTopLevel(v, i, ",;")
+		if end < 0 {
+			end = len(v)
+		}
+		if s := strings.TrimSpace(v[i:end]); s != "" {
+			if addr, ok := parseMailbox(s); ok {
+				l = append(l, addr)
+			}
+		}
+		if end >= len(v) {
+			break
+		}
+		i = end + 1
 	}
 	return l
+}
+
+func parseMailbox(s string) (imap.Address, bool) {
+	addr, err := mail.ParseAddress(s)
+	if err != nil {
+		return imap.Address{}, false
+	}
+	mailbox, host, ok := strings.Cut(addr.Address, "@")
+	if !ok {
+		return imap.Address{}, false
+	}
+	return imap.Address{
+		Name:    addr.Name,
+		Mailbox: mailbox,
+		Host:    host,
+	}, true
+}
+
+// decodePhrase decodes a group display-name phrase, including quoted strings
+// and RFC 2047 encoded-words.
+func decodePhrase(s string) string {
+	if addr, err := mail.ParseAddress(s + " <group@invalid>"); err == nil {
+		return addr.Name
+	}
+	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
+		var b strings.Builder
+		for i := 1; i < len(s)-1; i++ {
+			if s[i] == '\\' && i+1 < len(s)-1 {
+				i++
+			}
+			b.WriteByte(s[i])
+		}
+		return b.String()
+	}
+	return s
+}
+
+// skipCFWS returns the index of the first byte of s at or after i that is not
+// whitespace or part of an RFC 5322 comment.
+func skipCFWS(s string, i int) int {
+	for i < len(s) {
+		switch s[i] {
+		case ' ', '\t', '\r', '\n':
+			i++
+		case '(':
+			i = skipComment(s, i) + 1
+		default:
+			return i
+		}
+	}
+	return i
+}
+
+// indexTopLevel returns the index of the first byte of stops in s at or after
+// start that is not inside a quoted string, comment, angle-addr or domain
+// literal, or -1 if there is none.
+func indexTopLevel(s string, start int, stops string) int {
+	for i := start; i < len(s); i++ {
+		switch s[i] {
+		case '"':
+			i = skipQuoted(s, i)
+		case '(':
+			i = skipComment(s, i)
+		case '<':
+			i = skipEnclosed(s, i, '<', '>')
+		case '[':
+			i = skipEnclosed(s, i, '[', ']')
+		default:
+			if strings.IndexByte(stops, s[i]) >= 0 {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+// skipQuoted returns the index of the closing quote of the quoted string that
+// starts at i, or len(s)-1 if it is unterminated.
+func skipQuoted(s string, i int) int {
+	for i++; i < len(s); i++ {
+		switch s[i] {
+		case '\\':
+			i++
+		case '"':
+			return i
+		}
+	}
+	return len(s) - 1
+}
+
+// skipComment returns the index of the closing parenthesis of the comment that
+// starts at i, or len(s)-1 if it is unterminated.
+func skipComment(s string, i int) int {
+	depth := 0
+	for ; i < len(s); i++ {
+		switch s[i] {
+		case '\\':
+			i++
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return len(s) - 1
+}
+
+// skipEnclosed returns the index of the closing delimiter that matches the
+// opener at i, or len(s)-1 if it is unterminated.
+func skipEnclosed(s string, i int, open, close byte) int {
+	depth := 0
+	for ; i < len(s); i++ {
+		switch s[i] {
+		case '\\':
+			i++
+		case '"':
+			i = skipQuoted(s, i)
+		case open:
+			depth++
+		case close:
+			depth--
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return len(s) - 1
 }
 
 // ExtractBodyStructure extracts the structure of a message body.
