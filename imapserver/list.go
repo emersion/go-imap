@@ -183,7 +183,7 @@ func readListCmd(dec *imapwire.Decoder) (ref string, patterns []string, options 
 
 	hasPatterns, err := dec.List(func() error {
 		pattern, err := readListMailbox(dec)
-		if err == nil && pattern != "" {
+		if err == nil {
 			patterns = append(patterns, pattern)
 		}
 		return err
@@ -197,6 +197,9 @@ func readListCmd(dec *imapwire.Decoder) (ref string, patterns []string, options 
 		if err != nil {
 			return "", nil, nil, err
 		}
+		// Special-case for basic LIST - turn empty pattern into empty
+		// pattern list so the List implementation can detect this as a special-case
+		// and just return delimiter.
 		if pattern != "" {
 			patterns = append(patterns, pattern)
 		}
